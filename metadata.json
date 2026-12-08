@@ -1,0 +1,6 @@
+{
+  "name": "Pi Dash 3D – Endless Runner",
+  "description": "Fast-paced 3D cyber-temple endless runner built for the Pi Network ecosystem with full offline PWA gameplay, local persistence, and Pi SDK integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
