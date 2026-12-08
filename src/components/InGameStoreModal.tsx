@@ -50,7 +50,7 @@ export const InGameStoreModal: React.FC<InGameStoreModalProps> = ({
             <h3 className="font-display text-lg font-bold text-white">
               {meta?.title.split(':')[0]} Store
             </h3>
-            <p className="text-xs text-slate-400">Official Pi SDK · Training Coins · Zero P2P Transfers</p>
+            <p className="text-xs text-slate-400">Pi Testnet Only (Not Mainnet) · Training Coins · Zero P2P</p>
           </div>
           <div className="flex items-center gap-2">
             <span className="flex items-center gap-1 rounded-xl border border-amber-400/30 bg-[#1F1240] px-2.5 py-1 text-xs font-bold text-amber-300 font-mono-num">
@@ -146,8 +146,8 @@ export const InGameStoreModal: React.FC<InGameStoreModalProps> = ({
                         {busyId === item.id
                           ? 'Processing...'
                           : item.piExclusive
-                            ? `Official Pi SDK (${item.piTestnetPrice} π)`
-                            : `${item.piTestnetPrice} π`}
+                            ? `Pay ${item.piTestnetPrice} Testnet π`
+                            : `${item.piTestnetPrice} Testnet π`}
                       </button>
                     </>
                   )}

@@ -257,8 +257,8 @@ export async function logoutPiSession(): Promise<void> {
 }
 
 /**
- * Strictly merchant-only User-to-App (U2A) Pi payment via official Pi.createPayment().
- * Amounts, memos, and entitlements are prepared and validated exclusively on the server.
+ * Strictly merchant-only User-to-App (U2A) Pi Testnet payment via official Pi.createPayment().
+ * Amounts, memos, network ('Pi Testnet'), and entitlements are prepared and validated exclusively on the server.
  */
 export async function createPiTestnetPayment(params: {
   amount: number;
@@ -267,7 +267,7 @@ export async function createPiTestnetPayment(params: {
   itemId: string;
 }): Promise<{ paymentId: string; txid: string; entitlement?: AuthoritativePiOffer }> {
   if (!navigator.onLine) {
-    throw new Error('Internet connection required for Pi Network payments.');
+    throw new Error('Internet connection required for Pi Testnet payments.');
   }
   const initialized = await initPiSdk();
   if (!initialized) {
@@ -278,29 +278,49 @@ export async function createPiTestnetPayment(params: {
     await authenticateWithPi();
   }
 
-  // Request server-authoritative order amount, memo & metadata
-  const prepRes = await fetch('/api/pi/payments/prepare', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${inMemorySessionToken}`,
-    },
-    body: JSON.stringify({
-      gameId: params.gameId,
-      itemId: params.itemId,
-    }),
-  });
+  const requestPrepare = async () =>
+    fetch('/api/pi/payments/prepare', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${inMemorySessionToken}`,
+      },
+      body: JSON.stringify({
+        gameId: params.gameId,
+        itemId: params.itemId,
+        network: 'Pi Testnet',
+      }),
+    });
+
+  // Request server-authoritative order amount, memo & Testnet metadata
+  let prepRes = await requestPrepare();
+  if (prepRes.status === 401) {
+    await authenticateWithPi();
+    prepRes = await requestPrepare();
+  }
+
+  const prepContentType = prepRes.headers.get('content-type') || '';
+  if (!prepContentType.includes('application/json')) {
+    throw new Error(
+      `Pi Testnet payment backend (/api/pi/payments/prepare) returned HTTP ${prepRes.status} (non-JSON). Redeploy with /api routes active.`,
+    );
+  }
 
   const prepPayload = (await prepRes.json().catch(() => ({}))) as {
     error?: string;
     orderId?: string;
+    network?: string;
     amount?: number;
     memo?: string;
     metadata?: Record<string, unknown>;
   };
 
+  if (prepPayload.network && prepPayload.network !== 'Pi Testnet') {
+    throw new Error('Pi Mainnet is disabled. Only Pi Testnet payments are permitted.');
+  }
+
   if (!prepRes.ok || typeof prepPayload.amount !== 'number' || !prepPayload.memo || !prepPayload.metadata) {
-    throw new Error(prepPayload.error || 'Unable to prepare Pi payment order on server.');
+    throw new Error(prepPayload.error || `Unable to prepare Pi Testnet payment order (HTTP ${prepRes.status}).`);
   }
 
   const win = window as PiSDKWindow;
@@ -366,13 +386,13 @@ export async function createPiTestnetPayment(params: {
         onCancel: () => {
           if (!settled) {
             settled = true;
-            reject(new Error('Pi payment cancelled'));
+            reject(new Error('Pi Testnet payment cancelled'));
           }
         },
         onError: (error: Error) => {
           if (!settled) {
             settled = true;
-            reject(error || new Error('Pi payment error'));
+            reject(error?.message ? error : new Error('Pi Testnet payment error'));
           }
         },
       },

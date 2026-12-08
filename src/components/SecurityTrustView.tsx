@@ -113,7 +113,7 @@ export const SecurityTrustView: React.FC<SecurityTrustViewProps> = ({
                 Runtime &amp; Vault Verification
               </h3>
               <p className="text-xs text-slate-400">
-                Network: {isOnline ? 'Online' : 'Offline Mode'} · Pi SDK:{' '}
+                Network: {isOnline ? 'Online · Pi Testnet Only (Mainnet Disabled)' : 'Offline Mode'} · Pi SDK:{' '}
                 {sdkDetected ? 'Detected' : 'Outside Pi Browser'} · Local Runs: {save.totalRuns}
               </p>
             </div>

@@ -692,7 +692,7 @@ export default function App() {
                   <>
                     <Wifi className="w-3 h-3 text-cyan-400 shrink-0" />
                     <span className="truncate">
-                      {piReady ? 'Online · Verified Pi SDK' : 'Online · Practice Sync'}
+                      {piReady ? 'Online · Pi Testnet Only' : 'Online · Practice Sync'}
                     </span>
                   </>
                 ) : (
@@ -852,7 +852,7 @@ export default function App() {
                           ? 'Entering...'
                           : featuredTournamentActive
                             ? 'Tournament Active'
-                            : '0.1 π Challenge'}
+                            : '0.1 Testnet π Challenge'}
                       </span>
                     </button>
                     <button
@@ -948,7 +948,7 @@ export default function App() {
                             }`}
                           >
                             <Trophy className="w-3.5 h-3.5 text-amber-400" />
-                            <span>{tourneyActive ? 'Active' : '0.1 π'}</span>
+                            <span>{tourneyActive ? 'Active' : '0.1 Testnet π'}</span>
                           </button>
                           <button
                             type="button"
@@ -974,9 +974,9 @@ export default function App() {
                 <div className="flex items-start gap-2.5 min-w-0">
                   <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
                   <div className="text-xs leading-relaxed text-slate-300">
-                    <span className="font-semibold text-amber-300">Verified Pi Ecosystem Security: </span>
+                    <span className="font-semibold text-amber-300">Verified Pi Testnet Security: </span>
                     Never share your Pi Wallet passphrase. Pi Arcade will never ask for your passphrase.
-                    Offline Training Coins are non-transferable; live Pi transactions use official merchant Pi.createPayment() only.
+                    Offline Training Coins are non-transferable; live payments run strictly on Pi Testnet via official merchant Pi.createPayment() (Mainnet disabled).
                   </div>
                 </div>
                 <button

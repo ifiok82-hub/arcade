@@ -106,7 +106,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
       <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5">
         <div>
           <h2 className="font-display text-lg sm:text-xl font-bold text-white">Pi Arcade Store</h2>
-          <p className="text-xs text-slate-400">Official Pi SDK · Zero Fiat · Zero Peer-to-Peer Transfers</p>
+          <p className="text-xs text-slate-400">Pi Testnet Only (Not Mainnet) · Official Pi SDK · Zero P2P</p>
         </div>
         <div className="flex items-center gap-2.5">
           <div className="flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-[#1F1240] px-3 py-1.5">
@@ -267,8 +267,8 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                       {busyId === item.id
                         ? '...'
                         : item.piExclusive
-                          ? `Unlock ${item.piTestnetPrice} π`
-                          : `${item.piTestnetPrice} π`}
+                          ? `Unlock ${item.piTestnetPrice} Testnet π`
+                          : `${item.piTestnetPrice} Testnet π`}
                     </button>
                   </div>
                 )}
@@ -413,7 +413,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                           : 'border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
                       }`}
                     >
-                      {busyId === skin.id ? '...' : `${skin.piTestnetPrice} π`}
+                      {busyId === skin.id ? '...' : `${skin.piTestnetPrice} Testnet π`}
                     </button>
                   </div>
                 )}
@@ -492,7 +492,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                           : 'border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
                       }`}
                     >
-                      {busyId === board.id ? '...' : `${board.piTestnetPrice} π`}
+                      {busyId === board.id ? '...' : `${board.piTestnetPrice} Testnet π`}
                     </button>
                   </div>
                 )}

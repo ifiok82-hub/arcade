@@ -352,7 +352,7 @@ export const MetroRunnerView: React.FC<MetroRunnerViewProps> = ({
                   onClick={() => void handlePiRevive()}
                   className="min-h-[44px] rounded-xl border border-purple-400/40 bg-[#4B2E83] text-xs font-bold text-white disabled:opacity-40"
                 >
-                  {piBusy ? '...' : `Revive (${REVIVE_SHIELD_PI_COST} π)`}
+                  {piBusy ? '...' : `Revive (${REVIVE_SHIELD_PI_COST} Testnet π)`}
                 </button>
               </div>
 

@@ -2,28 +2,40 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { resolveAuthoritativePiOffer, type AuthoritativePiOffer } from './src/game/catalog';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.resolve(__dirname, '.data');
+const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const DATA_DIR = IS_SERVERLESS
+  ? path.join(os.tmpdir(), 'pi-arcade-data')
+  : path.resolve(__dirname, '.data');
 const LEADERBOARD_FILE = path.join(DATA_DIR, 'leaderboard.json');
 const PAYMENTS_FILE = path.join(DATA_DIR, 'payments.json');
 
 const APP_STUDIO_LOGIN_URL =
   'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
 const PI_API_BASE_URL = 'https://api.minepi.com';
+export const PI_ALLOWED_NETWORK = 'Pi Testnet';
 
 function getPiNetworkApiKey(): string {
   return (process.env.PI_NETWORK_API_KEY || process.env.PI_API_KEY || '').trim();
 }
 
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionSecret(): string {
+  const explicit = (process.env.SESSION_SECRET || '').trim();
+  if (explicit.length >= 16) return explicit;
+  const apiKey = getPiNetworkApiKey();
+  if (apiKey) {
+    return crypto.createHmac('sha256', apiKey).update('pi-arcade-session-v1').digest('hex');
+  }
+  return EPHEMERAL_FALLBACK_SECRET;
+}
 
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 
@@ -72,6 +84,7 @@ interface PaymentOrderRecord {
   amount: number;
   memo: string;
   direction: 'user_to_app';
+  network: typeof PI_ALLOWED_NETWORK;
   paymentId?: string;
   txid?: string;
   status: 'prepared' | 'approving' | 'approved' | 'completing' | 'completed';
@@ -87,6 +100,7 @@ interface PiPlatformPayment {
   amount?: number;
   memo?: string;
   direction?: string;
+  network?: string;
   metadata?: Record<string, unknown>;
   transaction?: {
     txid?: string;
@@ -134,6 +148,35 @@ function writePayments(records: PaymentOrderRecord[]): void {
   }
 }
 
+function signPreparedOrder(params: {
+  orderId: string;
+  uid: string;
+  gameId: string;
+  itemId: string;
+  amount: number;
+  network: string;
+}): string {
+  const canonical = `${params.orderId}|${params.uid}|${params.gameId}|${params.itemId}|${params.amount}|${params.network}`;
+  return crypto.createHmac('sha256', getSessionSecret()).update(canonical).digest('base64url');
+}
+
+function verifyPreparedOrderSignature(
+  sig: string,
+  params: {
+    orderId: string;
+    uid: string;
+    gameId: string;
+    itemId: string;
+    amount: number;
+    network: string;
+  },
+): boolean {
+  const expected = signPreparedOrder(params);
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  return sigBuf.length === expectedBuf.length && crypto.timingSafeEqual(sigBuf, expectedBuf);
+}
+
 function createAppSessionToken(user: { uid: string; username: string }): string {
   const now = Date.now();
   const payload: VerifiedSessionPayload = {
@@ -144,7 +187,7 @@ function createAppSessionToken(user: { uid: string; username: string }): string 
     jti: crypto.randomBytes(16).toString('hex'),
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
   return `${encoded}.${sig}`;
 }
 
@@ -154,7 +197,7 @@ function verifyAppSessionToken(token: string): VerifiedSessionPayload | null {
   const [encoded, sig] = parts;
   if (!encoded || !sig) return null;
 
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
+  const expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
   const sigBuf = Buffer.from(sig, 'utf8');
   const expectedBuf = Buffer.from(expectedSig, 'utf8');
   if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
@@ -267,6 +310,8 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      network: PI_ALLOWED_NETWORK,
+      mainnetDisabled: true,
       piConfigured: Boolean(getPiNetworkApiKey()),
       antiCheatActive: true,
     });
@@ -290,31 +335,46 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
     }
 
     try {
+      let verifiedUid = '';
+      let verifiedUsername = '';
+
       const appStudioRes = await fetch(APP_STUDIO_LOGIN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ accessToken: accessToken.trim() }),
       });
 
-      if (!appStudioRes.ok) {
-        res.status(401).json({ error: 'Pi accessToken verification failed.' });
-        return;
+      if (appStudioRes.ok) {
+        const appStudioData = (await appStudioRes.json()) as {
+          sessionToken?: string;
+          user?: { uid?: unknown; username?: unknown };
+        };
+        verifiedUid =
+          typeof appStudioData?.user?.uid === 'string' ? appStudioData.user.uid.trim() : '';
+        verifiedUsername =
+          typeof appStudioData?.user?.username === 'string'
+            ? appStudioData.user.username.trim().replace(/^@/, '').replace(/[<>]/g, '').slice(0, 48)
+            : '';
+      } else {
+        // Fallback to Pi Platform /v2/me verification if App Studio relay is unavailable
+        const meRes = await fetch(`${PI_API_BASE_URL}/v2/me`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${accessToken.trim()}` },
+        });
+        if (!meRes.ok) {
+          res.status(401).json({ error: 'Pi accessToken verification failed.' });
+          return;
+        }
+        const meData = (await meRes.json()) as { uid?: unknown; username?: unknown };
+        verifiedUid = typeof meData?.uid === 'string' ? meData.uid.trim() : '';
+        verifiedUsername =
+          typeof meData?.username === 'string'
+            ? meData.username.trim().replace(/^@/, '').replace(/[<>]/g, '').slice(0, 48)
+            : '';
       }
 
-      const appStudioData = (await appStudioRes.json()) as {
-        sessionToken?: string;
-        user?: { uid?: unknown; username?: unknown };
-      };
-
-      const verifiedUid =
-        typeof appStudioData?.user?.uid === 'string' ? appStudioData.user.uid.trim() : '';
-      const verifiedUsername =
-        typeof appStudioData?.user?.username === 'string'
-          ? appStudioData.user.username.trim().replace(/^@/, '').replace(/[<>]/g, '').slice(0, 48)
-          : '';
-
       if (!verifiedUid || !verifiedUsername) {
-        res.status(502).json({ error: 'Pi App Studio returned an incomplete user identity.' });
+        res.status(502).json({ error: 'Pi verification returned an incomplete user identity.' });
         return;
       }
 
@@ -325,6 +385,7 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
 
       res.json({
         sessionToken,
+        network: PI_ALLOWED_NETWORK,
         user: {
           uid: verifiedUid,
           username: verifiedUsername,
@@ -458,14 +519,25 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
     res.json({ ok: true, entry });
   });
 
+  async function extractPiErrorMessage(piRes: globalThis.Response, fallback: string): Promise<string> {
+    const raw = await piRes.text().catch(() => '');
+    if (!raw) return fallback;
+    try {
+      const parsed = JSON.parse(raw) as { error?: string; message?: string };
+      return parsed.message || parsed.error || raw;
+    } catch {
+      return raw;
+    }
+  }
+
   async function fetchPiPaymentById(paymentId: string, apiKey: string): Promise<PiPlatformPayment> {
     const piRes = await fetch(`${PI_API_BASE_URL}/v2/payments/${encodeURIComponent(paymentId)}`, {
       method: 'GET',
       headers: { Authorization: `Key ${apiKey}` },
     });
     if (!piRes.ok) {
-      const errText = await piRes.text().catch(() => '');
-      throw new Error(`Pi Platform payment lookup failed (${piRes.status}): ${errText || 'Not found'}`);
+      const errText = await extractPiErrorMessage(piRes, 'Not found');
+      throw new Error(`Pi Platform payment lookup failed (${piRes.status}): ${errText}`);
     }
     return (await piRes.json()) as PiPlatformPayment;
   }
@@ -477,6 +549,25 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
   ): { ok: true; offer: AuthoritativePiOffer; matchedOrder?: PaymentOrderRecord } | { ok: false; status: number; error: string } {
     if (piPayment.direction !== 'user_to_app') {
       return { ok: false, status: 400, error: 'Unsupported payment direction (expected user_to_app).' };
+    }
+    if (piPayment.network !== PI_ALLOWED_NETWORK) {
+      return {
+        ok: false,
+        status: 400,
+        error: piPayment.network
+          ? `Pi Mainnet is disabled. Only ${PI_ALLOWED_NETWORK} payments are permitted (received ${piPayment.network}).`
+          : `Missing Pi network identifier. Only ${PI_ALLOWED_NETWORK} payments are permitted.`,
+      };
+    }
+    if (
+      typeof piPayment.metadata?.network === 'string' &&
+      piPayment.metadata.network !== PI_ALLOWED_NETWORK
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Pi Mainnet is disabled. Payment metadata network must be ${PI_ALLOWED_NETWORK}.`,
+      };
     }
     if (!piPayment.user_uid || piPayment.user_uid !== verifiedUid) {
       return { ok: false, status: 403, error: 'Payment user_uid does not match authenticated Pioneer.' };
@@ -497,6 +588,21 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
     }
 
     const orderId = typeof piPayment.metadata?.orderId === 'string' ? piPayment.metadata.orderId : '';
+    const orderSig = typeof piPayment.metadata?.orderSig === 'string' ? piPayment.metadata.orderSig : '';
+    if (orderId && orderSig) {
+      const sigOk = verifyPreparedOrderSignature(orderSig, {
+        orderId,
+        uid: verifiedUid,
+        gameId: offer.gameId,
+        itemId: offer.itemId,
+        amount: offer.amount,
+        network: PI_ALLOWED_NETWORK,
+      });
+      if (!sigOk) {
+        return { ok: false, status: 403, error: 'Prepared order signature verification failed.' };
+      }
+    }
+
     let matchedOrder: PaymentOrderRecord | undefined;
     if (orderId) {
       matchedOrder = existingOrders.find((o) => o.orderId === orderId);
@@ -518,7 +624,7 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
   }
 
   /**
-   * Prepare a server-authoritative U2A payment order before calling Pi.createPayment()
+   * Prepare a server-authoritative U2A Pi Testnet payment order before calling Pi.createPayment()
    */
   app.post('/api/pi/payments/prepare', (req: Request, res: Response) => {
     const clientIp = req.ip || 'unknown';
@@ -529,7 +635,23 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
 
     const verifiedUser = getAuthenticatedPiUser(req);
     if (!verifiedUser) {
-      res.status(401).json({ error: 'Pi authentication is required before initiating payments.' });
+      res.status(401).json({ error: 'Pi authentication is required before initiating Testnet payments.' });
+      return;
+    }
+
+    const apiKey = getPiNetworkApiKey();
+    if (!apiKey) {
+      res.status(503).json({
+        error: 'PI_NETWORK_API_KEY is not configured on the server. Add your Pi Testnet Server API Key in environment secrets.',
+      });
+      return;
+    }
+
+    const requestedNetwork = typeof req.body?.network === 'string' ? req.body.network.trim() : PI_ALLOWED_NETWORK;
+    if (requestedNetwork !== PI_ALLOWED_NETWORK) {
+      res.status(400).json({
+        error: `Pi Mainnet is disabled. Only ${PI_ALLOWED_NETWORK} payments are allowed right now.`,
+      });
       return;
     }
 
@@ -542,6 +664,14 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
     }
 
     const orderId = `ord_${crypto.randomBytes(12).toString('hex')}`;
+    const orderSig = signPreparedOrder({
+      orderId,
+      uid: verifiedUser.uid,
+      gameId: offer.gameId,
+      itemId: offer.itemId,
+      amount: offer.amount,
+      network: PI_ALLOWED_NETWORK,
+    });
     const orders = readPayments();
     const record: PaymentOrderRecord = {
       orderId,
@@ -551,6 +681,7 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
       amount: offer.amount,
       memo: offer.memo,
       direction: 'user_to_app',
+      network: PI_ALLOWED_NETWORK,
       status: 'prepared',
       granted: false,
       entitlement: offer,
@@ -561,13 +692,16 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
 
     res.json({
       orderId,
+      network: PI_ALLOWED_NETWORK,
       amount: offer.amount,
       memo: offer.memo,
       metadata: {
         orderId,
+        orderSig,
         gameId: offer.gameId,
         itemId: offer.itemId,
         direction: 'user_to_app',
+        network: PI_ALLOWED_NETWORK,
       },
     });
   });
@@ -653,6 +787,7 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
           amount: validation.offer.amount,
           memo: validation.offer.memo,
           direction: 'user_to_app',
+          network: PI_ALLOWED_NETWORK,
           paymentId,
           status: 'approving',
           granted: false,
@@ -674,8 +809,8 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
           headers: { Authorization: `Key ${apiKey}` },
         });
         if (!piRes.ok) {
-          const text = await piRes.text();
-          res.status(piRes.status).json({ error: text || 'Pi approval failed' });
+          const errMessage = await extractPiErrorMessage(piRes, 'Pi Testnet approval failed');
+          res.status(piRes.status).json({ error: errMessage });
           return;
         }
         approvedData = (await piRes.json()) as PiPlatformPayment;
@@ -774,6 +909,7 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
           amount: validation.offer.amount,
           memo: validation.offer.memo,
           direction: 'user_to_app',
+          network: PI_ALLOWED_NETWORK,
           paymentId,
           txid,
           status: 'completing',
@@ -801,8 +937,8 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
           body: JSON.stringify({ txid }),
         });
         if (!piRes.ok) {
-          const text = await piRes.text();
-          res.status(piRes.status).json({ error: text || 'Pi completion failed' });
+          const errMessage = await extractPiErrorMessage(piRes, 'Pi Testnet completion failed');
+          res.status(piRes.status).json({ error: errMessage });
           return;
         }
         completedData = (await piRes.json()) as PiPlatformPayment;
@@ -869,9 +1005,16 @@ async function startServer() {
   });
 }
 
-const isEntrypoint =
-  Boolean(process.argv[1]) &&
-  fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url));
+const isEntrypoint = (() => {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+})();
 
 if (isEntrypoint) {
   void startServer();
