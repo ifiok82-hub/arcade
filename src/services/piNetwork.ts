@@ -16,70 +16,148 @@ interface PiSDKPaymentCallbacks {
 
 interface PiSDKWindow extends Window {
   Pi?: {
-    init: (config: { version: string; sandbox?: boolean }) => void;
+    init: (config: { version: string }) => Promise<void> | void;
     authenticate: (
       scopes: string[],
       onIncompletePaymentFound?: (payment: unknown) => void,
-    ) => Promise<{ accessToken: string; user: { uid: string; username: string } }>;
+    ) => Promise<{ accessToken: string; user?: { uid?: string; username?: string } }>;
     createPayment: (paymentData: PiSDKPaymentData, callbacks: PiSDKPaymentCallbacks) => void;
   };
 }
 
 let piInitialized = false;
+let piInitPromise: Promise<boolean> | null = null;
+let paymentsScopeGranted = false;
+
+// Session token & verified identity live strictly in memory (never localStorage/sessionStorage)
+let inMemorySessionToken: string | null = null;
+let inMemoryVerifiedUser: { uid: string; username: string } | null = null;
+
+export function getSessionToken(): string | null {
+  return inMemorySessionToken;
+}
+
+export function getVerifiedPiUser(): { uid: string; username: string } | null {
+  return inMemoryVerifiedUser;
+}
+
+export function clearPiSessionMemory(): void {
+  inMemorySessionToken = null;
+  inMemoryVerifiedUser = null;
+  paymentsScopeGranted = false;
+}
 
 export function isPiSdkLoaded(): boolean {
   if (typeof window === 'undefined') return false;
   return Boolean((window as PiSDKWindow).Pi);
 }
 
-export function initPiSdk(): boolean {
+/**
+ * Awaits Pi.init({ version: "2.0" }) fully before returning.
+ * Sandbox mode is auto-detected by the Pi SDK and never passed explicitly.
+ */
+export async function initPiSdk(): Promise<boolean> {
   if (typeof window === 'undefined') return false;
   const win = window as PiSDKWindow;
   if (!win.Pi) return false;
-  if (!piInitialized) {
-    try {
-      const isSandboxHost =
-        window.location.hostname === 'localhost' ||
-        window.location.hostname.includes('ais-dev') ||
-        window.location.hostname.includes('sandbox');
-      win.Pi.init({ version: '2.0', sandbox: isSandboxHost });
-      piInitialized = true;
-    } catch {
-      return false;
-    }
+  if (piInitialized) return true;
+  if (!piInitPromise) {
+    piInitPromise = (async () => {
+      try {
+        await win.Pi!.init({ version: '2.0' });
+        piInitialized = true;
+        return true;
+      } catch {
+        piInitPromise = null;
+        return false;
+      }
+    })();
   }
-  return true;
+  return piInitPromise;
 }
 
+async function handleIncompletePaymentFound(incompletePayment: unknown): Promise<void> {
+  try {
+    const payment = incompletePayment as { identifier?: string; transaction?: { txid?: string } };
+    if (payment?.identifier && payment?.transaction?.txid) {
+      await fetch('/api/pi/complete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+        },
+        body: JSON.stringify({ paymentId: payment.identifier, txid: payment.transaction.txid }),
+      });
+    }
+  } catch {
+    // Ignore incomplete payment cleanup failure
+  }
+}
+
+/**
+ * STEP 1 & STEP 2 (Server-exchanged):
+ * 1. Awaits Pi.init({ version: "2.0" })
+ * 2. Calls Pi.authenticate(["username"], onIncompletePaymentFound)
+ * 3. Extracts ONLY accessToken (ignoring browser uid/username) and exchanges it via POST /api/pi/auth/login
+ * 4. Keeps the server-issued sessionToken in JS memory and returns the server-verified user identity.
+ */
 export async function authenticateWithPi(): Promise<PiUser> {
   if (!navigator.onLine) {
     throw new Error('You are currently offline. Play in Offline Guest Mode or reconnect to sign in with Pi.');
   }
-  if (!initPiSdk()) {
+  const initialized = await initPiSdk();
+  if (!initialized) {
     throw new Error('Pi Browser SDK is unavailable here. Open inside the Pi Browser (pinet.com) or play Offline.');
   }
   const win = window as PiSDKWindow;
-  const authResult = await win.Pi!.authenticate(['username', 'payments'], async (incompletePayment) => {
-    try {
-      const payment = incompletePayment as { identifier?: string; transaction?: { txid?: string } };
-      if (payment?.identifier && payment?.transaction?.txid) {
-        await fetch('/api/pi/complete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ paymentId: payment.identifier, txid: payment.transaction.txid }),
-        });
-      }
-    } catch {
-      // Ignore incomplete payment cleanup failure
-    }
+  const authResult = await win.Pi!.authenticate(['username'], handleIncompletePaymentFound);
+  const accessToken = authResult?.accessToken;
+  if (typeof accessToken !== 'string' || !accessToken.trim()) {
+    throw new Error('Pi authentication did not return a valid access token.');
+  }
+
+  // Exchange accessToken server-side with App Studio (never send browser uid/username)
+  const res = await fetch('/api/pi/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ accessToken: accessToken.trim() }),
   });
 
+  const payload = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    sessionToken?: string;
+    user?: { uid?: string; username?: string };
+  };
+
+  if (!res.ok || !payload.sessionToken || !payload.user?.uid || !payload.user?.username) {
+    throw new Error(payload.error || 'Server verification of Pi authentication failed.');
+  }
+
+  inMemorySessionToken = payload.sessionToken;
+  inMemoryVerifiedUser = {
+    uid: payload.user.uid,
+    username: payload.user.username,
+  };
+
   return {
-    uid: authResult.user.uid,
-    username: authResult.user.username,
-    accessToken: authResult.accessToken,
+    uid: payload.user.uid,
+    username: payload.user.username,
     mode: 'pi',
   };
+}
+
+export async function logoutPiSession(): Promise<void> {
+  const token = inMemorySessionToken;
+  clearPiSessionMemory();
+  if (!token || !navigator.onLine) return;
+  try {
+    await fetch('/api/pi/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    // Ignore network logout errors
+  }
 }
 
 /**
@@ -98,10 +176,16 @@ export async function createPiTestnetPayment(params: {
   if (!Number.isFinite(params.amount) || params.amount <= 0 || params.amount > 100) {
     throw new Error('Invalid Pi payment amount.');
   }
-  if (!initPiSdk()) {
+  const initialized = await initPiSdk();
+  if (!initialized) {
     throw new Error('Official Pi payments require Pi Browser. Earn local Training Coins offline anytime.');
   }
   const win = window as PiSDKWindow;
+
+  if (!paymentsScopeGranted) {
+    await win.Pi!.authenticate(['username', 'payments'], handleIncompletePaymentFound);
+    paymentsScopeGranted = true;
+  }
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -120,7 +204,10 @@ export async function createPiTestnetPayment(params: {
           try {
             const res = await fetch('/api/pi/approve', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+              },
               body: JSON.stringify({ paymentId }),
             });
             if (!res.ok) {
@@ -138,7 +225,10 @@ export async function createPiTestnetPayment(params: {
           try {
             const res = await fetch('/api/pi/complete', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+              },
               body: JSON.stringify({ paymentId, txid }),
             });
             if (!res.ok) {
@@ -175,11 +265,9 @@ export async function createPiTestnetPayment(params: {
 
 export async function syncRunsToServer(
   runs: RunRecord[],
-  user: PiUser | null,
+  _user: PiUser | null,
 ): Promise<string[]> {
   if (!navigator.onLine || runs.length === 0) return [];
-  const username = user?.username ? `@${user.username.replace(/^@/, '')}` : 'Guest Pioneer';
-  const isPiVerified = user?.mode === 'pi';
 
   const syncedIds: string[] = [];
   for (const run of runs) {
@@ -199,15 +287,16 @@ export async function syncRunsToServer(
     try {
       const res = await fetch('/api/leaderboard', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+        },
         body: JSON.stringify({
           id: run.id,
           gameId: run.gameId,
-          username,
           score: run.score,
           metricLabel: run.metricLabel,
           date: run.date,
-          isPiVerified,
           durationMs,
           nonce,
           gameplayHash,

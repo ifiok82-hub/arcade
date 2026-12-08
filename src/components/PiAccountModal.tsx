@@ -6,6 +6,7 @@ import type { PlayerSaveData } from '../types/game';
 interface PiAccountModalProps {
   save: PlayerSaveData;
   isOnline: boolean;
+  isPiVerified?: boolean;
   isEmbedded?: boolean;
   onPiLogin: () => Promise<void>;
   onGuestMode: () => void;
@@ -17,6 +18,7 @@ interface PiAccountModalProps {
 export const PiAccountModal: React.FC<PiAccountModalProps> = ({
   save,
   isOnline,
+  isPiVerified = false,
   isEmbedded = false,
   onPiLogin,
   onGuestMode,
@@ -28,6 +30,7 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const sdkAvailable = isPiSdkLoaded();
   const { piUser } = save;
+  const verifiedActive = isPiVerified && piUser?.mode === 'pi';
 
   const handleLogin = async () => {
     setError(null);
@@ -62,15 +65,15 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
       <div className="mt-4 rounded-2xl border border-white/10 bg-[#1B1038] p-4">
         <div className="flex items-center gap-3">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#4B2E83] text-amber-300">
-            {piUser?.mode === 'pi' ? <ShieldCheck className="w-6 h-6" /> : <User className="w-6 h-6" />}
+            {verifiedActive ? <ShieldCheck className="w-6 h-6" /> : <User className="w-6 h-6" />}
           </div>
           <div className="min-w-0">
             <div className="text-base font-bold text-white truncate">
-              {piUser?.mode === 'pi' ? `@${piUser.username}` : 'Guest Pioneer (Offline Mode)'}
+              {verifiedActive && piUser ? `@${piUser.username}` : 'Guest Pioneer (Offline Mode)'}
             </div>
             <div className="text-xs text-slate-400">
-              {piUser?.mode === 'pi'
-                ? 'Pi Network SDK Connected · Payments Ready'
+              {verifiedActive
+                ? 'Pi App Studio Verified Session · Payments Ready'
                 : 'Progress & unlocks saved locally in IndexedDB'}
             </div>
           </div>
@@ -119,7 +122,7 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
         >
           {loading
             ? 'Connecting Pi Browser...'
-            : piUser?.mode === 'pi'
+            : verifiedActive
               ? 'Reconnect Pi Account'
               : 'One-Tap Pi Login'}
         </button>

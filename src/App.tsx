@@ -41,8 +41,10 @@ import { appendSecurityAudit } from './services/integrity';
 import {
   authenticateWithPi,
   createPiTestnetPayment,
+  getVerifiedPiUser,
   initPiSdk,
   isPiSdkLoaded,
+  logoutPiSession,
   syncRunsToServer,
 } from './services/piNetwork';
 import {
@@ -76,6 +78,7 @@ export default function App() {
   const [activeGame, setActiveGame] = useState<GameId | null>(null);
   const [inGameStoreFor, setInGameStoreFor] = useState<GameId | null>(null);
   const [busyTournamentGame, setBusyTournamentGame] = useState<GameId | null>(null);
+  const [piSessionVerified, setPiSessionVerified] = useState<boolean>(() => Boolean(getVerifiedPiUser()));
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -86,9 +89,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    initPiSdk();
     soundSynth.setMuted(saveRef.current.muted);
     soundSynth.setHapticsEnabled(saveRef.current.hapticsEnabled);
+    void initPiSdk().then((sdkReady) => {
+      if (sdkReady && saveRef.current.piUser?.mode === 'pi' && navigator.onLine) {
+        void authenticateWithPi()
+          .then((verifiedUser) => {
+            setPiSessionVerified(true);
+            setSave((prev) => {
+              const next: PlayerSaveData = { ...prev, piUser: verifiedUser };
+              persistSaveData(next);
+              return next;
+            });
+          })
+          .catch(() => {
+            setPiSessionVerified(false);
+          });
+      }
+    });
     void readFromIDB().then((idbData) => {
       if (idbData && idbData.totalRuns > saveRef.current.totalRuns) {
         setSave(idbData);
@@ -175,7 +193,7 @@ export default function App() {
       showToast('Reconnect online inside Pi Browser to enter 0.1 π Daily Challenge.');
       return;
     }
-    if (save.piUser?.mode !== 'pi') {
+    if (!piSessionVerified || save.piUser?.mode !== 'pi') {
       showToast('Sign in with One-Tap Pi Login on Profile tab first.');
       setHubTab('profile');
       return;
@@ -355,6 +373,7 @@ export default function App() {
 
   const handlePiLogin = async () => {
     const user = await authenticateWithPi();
+    setPiSessionVerified(true);
     soundSynth.playUnlock();
     updateSave((prev) => ({
       ...prev,
@@ -362,7 +381,7 @@ export default function App() {
       securityLogs: appendSecurityAudit(prev.securityLogs, {
         category: 'auth',
         status: 'verified',
-        message: `Authenticated @${user.username} via official Pi Network SDK.`,
+        message: `Authenticated @${user.username} via Pi App Studio server verification.`,
       }),
     }));
     showToast(`Connected as @${user.username}`);
@@ -371,6 +390,8 @@ export default function App() {
 
   const handleGuestMode = () => {
     soundSynth.playClick();
+    setPiSessionVerified(false);
+    void logoutPiSession();
     updateSave((prev) => ({
       ...prev,
       piUser: { uid: 'guest-local', username: 'Guest', mode: 'guest' },
@@ -411,10 +432,11 @@ export default function App() {
     }
   };
 
-  const displayName = save.piUser?.mode === 'pi' ? `@${save.piUser.username}` : 'Guest';
+  const isVerifiedPiUser = piSessionVerified && save.piUser?.mode === 'pi';
+  const displayName = isVerifiedPiUser && save.piUser ? `@${save.piUser.username}` : 'Guest';
   const featuredGame = GAME_HUB_LIST.find((g) => g.id === selectedCarouselGame) || GAME_HUB_LIST[0];
   const featuredTournamentActive = hasActiveTournamentPass(save, featuredGame.id);
-  const piReady = isPiSdkLoaded() || save.piUser?.mode === 'pi';
+  const piReady = isPiSdkLoaded() || isVerifiedPiUser;
 
   // ACTIVE GAME VIEWPORT
   if (activeGame) {
@@ -424,7 +446,7 @@ export default function App() {
           <MetroRunnerView
             save={save}
             isOnline={isOnline}
-            isPiUser={save.piUser?.mode === 'pi'}
+            isPiUser={isVerifiedPiUser}
             onUseReviveShield={() => {
               if (save.consumables.runnerRevives <= 0) return false;
               updateSave((prev) => ({
@@ -534,7 +556,7 @@ export default function App() {
             gameId={inGameStoreFor}
             save={save}
             isOnline={isOnline}
-            isPiUser={save.piUser?.mode === 'pi'}
+            isPiUser={isVerifiedPiUser}
             onClose={() => setInGameStoreFor(null)}
             onBuyWithCoins={handleBuyArcadeItemWithCoins}
             onEquipItem={handleEquipArcadeItem}
@@ -852,7 +874,7 @@ export default function App() {
             save={save}
             initialGameId={selectedCarouselGame}
             isOnline={isOnline}
-            isPiUser={save.piUser?.mode === 'pi'}
+            isPiUser={isVerifiedPiUser}
             isEmbedded
             onUpgradePowerUp={handleUpgradePowerUp}
             onUnlockSkinWithCoins={handleUnlockSkinWithCoins}
@@ -877,6 +899,7 @@ export default function App() {
           <PiAccountModal
             save={save}
             isOnline={isOnline}
+            isPiVerified={isVerifiedPiUser}
             isEmbedded
             onPiLogin={handlePiLogin}
             onGuestMode={handleGuestMode}
@@ -926,7 +949,7 @@ export default function App() {
           gameId={inGameStoreFor}
           save={save}
           isOnline={isOnline}
-          isPiUser={save.piUser?.mode === 'pi'}
+          isPiUser={isVerifiedPiUser}
           onClose={() => setInGameStoreFor(null)}
           onBuyWithCoins={handleBuyArcadeItemWithCoins}
           onEquipItem={handleEquipArcadeItem}

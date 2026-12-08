@@ -103,7 +103,6 @@ export interface LeaderboardEntry {
 export interface PiUser {
   uid: string;
   username: string;
-  accessToken?: string;
   mode: 'pi' | 'guest';
 }
 

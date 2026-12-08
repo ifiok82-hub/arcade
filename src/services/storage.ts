@@ -105,6 +105,13 @@ function mergeWithDefaults(parsed: Partial<PlayerSaveData>): PlayerSaveData {
       Array.isArray(parsed.securityLogs) && parsed.securityLogs.length > 0
         ? parsed.securityLogs
         : DEFAULT_SAVE_DATA.securityLogs,
+    piUser: parsed.piUser
+      ? {
+          uid: parsed.piUser.uid,
+          username: parsed.piUser.username,
+          mode: parsed.piUser.mode,
+        }
+      : null,
   };
 }
 
