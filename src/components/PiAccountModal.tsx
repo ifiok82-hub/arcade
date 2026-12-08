@@ -117,7 +117,9 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
 
       {!piSdkReady && isOnline && (
         <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-950/40 p-3 text-xs text-rose-200">
-          <span>Pi SDK not loaded. Open in Pi Browser</span>
+          <span className="break-words">
+            Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app
+          </span>
           {onRetrySdk && (
             <button
               type="button"

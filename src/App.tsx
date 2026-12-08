@@ -39,8 +39,9 @@ import {
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { appendSecurityAudit } from './services/integrity';
 import {
+  detectPiBrowser,
   getVerifiedPiUser,
-  initPiSdk,
+  isPiSdkLoaded,
   logoutPiSession,
   payMetroRunnerChallenge,
   setOnChallengeRecovered,
@@ -80,11 +81,12 @@ export default function App() {
   const [inGameStoreFor, setInGameStoreFor] = useState<GameId | null>(null);
   const [busyTournamentGame, setBusyTournamentGame] = useState<GameId | null>(null);
 
-  // Pi SDK & Auth states: strictly verified in memory, tap-only sign in, zero mount auto-login
+  // Pi SDK & Auth states: strictly verified in memory, tap-only sign in, zero Pi.init or Pi.authenticate on load
   const [piSdkStatus, setPiSdkStatus] = useState<'checking' | 'ready' | 'missing'>('checking');
   const [piSessionVerified, setPiSessionVerified] = useState<boolean>(() => Boolean(getVerifiedPiUser()));
   const [piAuthStatus, setPiAuthStatus] = useState<PiAuthStatus>('idle');
   const [piAuthError, setPiAuthError] = useState<string | null>(null);
+  const [piAuthInfo, setPiAuthInfo] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -96,11 +98,15 @@ export default function App() {
 
   const handleRetryPiSdk = useCallback(async () => {
     setPiSdkStatus('checking');
-    const ready = await initPiSdk(true);
-    setPiSdkStatus(ready ? 'ready' : 'missing');
-    if (!ready) {
-      showToast('Pi SDK not loaded. Open in Pi Browser');
+    const detected = detectPiBrowser();
+    console.log('[PiAuth] Retry SDK check:', detected);
+    if (detected.hasWindowPi) {
+      setPiSdkStatus('ready');
+      setPiAuthError(null);
+      return;
     }
+    setPiSdkStatus('missing');
+    showToast('Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app');
   }, [showToast]);
 
   useEffect(() => {
@@ -128,10 +134,26 @@ export default function App() {
       showToast('Resumed Metro Runner 3D Challenge (0.1 Testnet π)!');
     });
 
-    // ONLY run Pi.init({ version: "2.0" }) on load — NEVER call Pi.authenticate automatically
-    void initPiSdk().then((sdkReady) => {
-      setPiSdkStatus(sdkReady ? 'ready' : 'missing');
-    });
+    // ONLY detect window.Pi on load — NEVER call Pi.init() or Pi.authenticate() automatically
+    let cancelled = false;
+    const checkSdk = async () => {
+      for (let i = 0; i < 15; i++) {
+        if (cancelled) return;
+        if (isPiSdkLoaded()) {
+          const info = detectPiBrowser();
+          console.log('[PiAuth] SDK detected on load:', info);
+          setPiSdkStatus('ready');
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (!cancelled) {
+        const info = detectPiBrowser();
+        console.log('[PiAuth] SDK missing on load:', info);
+        setPiSdkStatus('missing');
+      }
+    };
+    void checkSdk();
 
     void readFromIDB().then((idbData) => {
       if (idbData && idbData.totalRuns > saveRef.current.totalRuns) {
@@ -140,7 +162,10 @@ export default function App() {
       }
     });
 
-    return () => setOnChallengeRecovered(null);
+    return () => {
+      cancelled = true;
+      setOnChallengeRecovered(null);
+    };
   }, [showToast]);
 
   const updateSave = useCallback((updater: (prev: PlayerSaveData) => PlayerSaveData) => {
@@ -213,13 +238,25 @@ export default function App() {
 
   const handlePiLogin = async () => {
     if (piAuthStatus === 'signing_in') return;
+    if (!isPiSdkLoaded()) {
+      const msg = 'Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app';
+      setPiSdkStatus('missing');
+      setPiAuthStatus('error');
+      setPiAuthError(msg);
+      setPiAuthInfo(null);
+      throw new Error(msg);
+    }
+
     setPiAuthStatus('signing_in');
     setPiAuthError(null);
+    setPiAuthInfo('Waiting for Pi popup - approve in Pi Browser...');
+
     try {
-      const user = await signInWithPi();
+      const user = await signInWithPi((statusMsg) => setPiAuthInfo(statusMsg));
       setPiSdkStatus('ready');
       setPiSessionVerified(true);
       setPiAuthStatus('idle');
+      setPiAuthInfo(null);
       soundSynth.playUnlock();
       updateSave((prev) => ({
         ...prev,
@@ -236,6 +273,7 @@ export default function App() {
       const message = err instanceof Error ? err.message : 'Unable to sign in with Pi.';
       setPiSessionVerified(false);
       setPiAuthStatus('error');
+      setPiAuthInfo(null);
       setPiAuthError(message);
       throw err;
     }
@@ -409,6 +447,7 @@ export default function App() {
     setPiSessionVerified(false);
     setPiAuthStatus('idle');
     setPiAuthError(null);
+    setPiAuthInfo(null);
     void logoutPiSession();
     updateSave((prev) => ({
       ...prev,
@@ -654,7 +693,7 @@ export default function App() {
               type="button"
               disabled={piAuthStatus === 'signing_in'}
               onClick={() => {
-                if (!isVerifiedPiUser && isOnline && piSdkReady) {
+                if (!isVerifiedPiUser && isOnline) {
                   void handlePiLogin().catch((err) => {
                     showToast(err instanceof Error ? err.message : 'Unable to sign in with Pi');
                   });
@@ -703,8 +742,8 @@ export default function App() {
             <div className="mx-auto max-w-6xl space-y-5">
               {isOnline && piSdkStatus === 'missing' && !isVerifiedPiUser && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-rose-400/40 bg-rose-950/35 px-4 py-3">
-                  <div className="text-xs text-rose-100">
-                    Pi SDK not loaded. Open in Pi Browser
+                  <div className="text-xs text-rose-100 break-words">
+                    Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app
                   </div>
                   <button
                     type="button"
@@ -724,6 +763,9 @@ export default function App() {
                       <span className="font-semibold text-amber-300">Pi Pioneer Auth: </span>
                       Tap Sign in with Pi to unlock Metro Runner 3D Challenge (0.1 Testnet π).
                     </div>
+                    {piAuthInfo && (
+                      <div className="mt-1 text-cyan-300 break-words">{piAuthInfo}</div>
+                    )}
                     {piAuthError && (
                       <div className="mt-1 text-amber-200 break-words">{piAuthError}</div>
                     )}
