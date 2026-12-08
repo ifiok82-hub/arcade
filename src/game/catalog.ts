@@ -467,3 +467,98 @@ export function getUpgradeNextCost(type: PowerUpType, currentLevel: number): num
 
 export const REVIVE_SHIELD_COIN_COST = 50;
 export const REVIVE_SHIELD_PI_COST = 0.1;
+
+export interface AuthoritativePiOffer {
+  gameId: GameId;
+  itemId: string;
+  amount: number;
+  memo: string;
+  entitlementType: 'skin' | 'hoverboard' | 'arcade_item' | 'revive' | 'tournament';
+  consumableKey?: 'runnerRevives' | 'runnerScoreBoosters' | 'boxingStaminaBoosts' | 'shooterExtraTime';
+  consumableAmount?: number;
+  category?: string;
+}
+
+const VALID_GAME_IDS_SET = new Set<GameId>([
+  'metro_runner',
+  'football_pro',
+  'ring_boxing',
+  'fury_fighters',
+  'ball_shooter',
+]);
+
+export function resolveAuthoritativePiOffer(
+  gameId: string,
+  itemId: string,
+): AuthoritativePiOffer | null {
+  if (!VALID_GAME_IDS_SET.has(gameId as GameId) || typeof itemId !== 'string') {
+    return null;
+  }
+  const typedGameId = gameId as GameId;
+
+  if (typedGameId === 'metro_runner' && itemId === 'mid_run_revive') {
+    return {
+      gameId: typedGameId,
+      itemId,
+      amount: REVIVE_SHIELD_PI_COST,
+      memo: 'Metro Runner 3D: Instant Mid-Run Revive',
+      entitlementType: 'revive',
+      consumableKey: 'runnerRevives',
+      consumableAmount: 1,
+    };
+  }
+
+  if (/^tournament_\d{4}-\d{2}-\d{2}$/.test(itemId)) {
+    const meta = GAME_HUB_LIST.find((g) => g.id === typedGameId);
+    return {
+      gameId: typedGameId,
+      itemId,
+      amount: TOURNAMENT_ENTRY_PI_COST,
+      memo: `Pi Arcade Tournament Pass: ${meta?.title || typedGameId}`,
+      entitlementType: 'tournament',
+    };
+  }
+
+  if (typedGameId === 'metro_runner') {
+    const skin = SKINS.find((s) => s.id === itemId && s.piTestnetPrice > 0);
+    if (skin) {
+      return {
+        gameId: typedGameId,
+        itemId: skin.id,
+        amount: skin.piTestnetPrice,
+        memo: `Pi Arcade: Unlock ${skin.name}`,
+        entitlementType: 'skin',
+      };
+    }
+
+    const board = HOVERBOARDS.find((b) => b.id === itemId && b.piTestnetPrice > 0);
+    if (board) {
+      return {
+        gameId: typedGameId,
+        itemId: board.id,
+        amount: board.piTestnetPrice,
+        memo: `Pi Arcade: Unlock ${board.name}`,
+        entitlementType: 'hoverboard',
+      };
+    }
+  }
+
+  const arcadeItem = ARCADE_SHOP_ITEMS.find(
+    (it) => it.gameId === typedGameId && it.id === itemId && it.piTestnetPrice > 0,
+  );
+  if (arcadeItem) {
+    return {
+      gameId: typedGameId,
+      itemId: arcadeItem.id,
+      amount: arcadeItem.piTestnetPrice,
+      memo: `Pi Arcade: ${arcadeItem.name}`,
+      entitlementType: 'arcade_item',
+      consumableKey: arcadeItem.consumableKey,
+      consumableAmount: arcadeItem.consumableAmount,
+      category: arcadeItem.category,
+    };
+  }
+
+  return null;
+}
+

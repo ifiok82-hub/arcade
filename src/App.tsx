@@ -28,6 +28,7 @@ import { FootballView } from './components/games/FootballView';
 import { MetroRunnerView } from './components/games/MetroRunnerView';
 import { soundSynth } from './game/audio';
 import {
+  ARCADE_SHOP_ITEMS,
   GAME_HUB_LIST,
   HOVERBOARDS,
   REVIVE_SHIELD_COIN_COST,
@@ -45,6 +46,7 @@ import {
   initPiSdk,
   isPiSdkLoaded,
   logoutPiSession,
+  setOnEntitlementRecovered,
   syncRunsToServer,
 } from './services/piNetwork';
 import {
@@ -93,6 +95,67 @@ export default function App() {
   useEffect(() => {
     soundSynth.setMuted(saveRef.current.muted);
     soundSynth.setHapticsEnabled(saveRef.current.hapticsEnabled);
+    setOnEntitlementRecovered((entitlement) => {
+      setSave((prev) => {
+        let next: PlayerSaveData = { ...prev };
+        if (entitlement.entitlementType === 'skin') {
+          const skinId = entitlement.itemId as SkinId;
+          next.unlockedSkins = prev.unlockedSkins.includes(skinId)
+            ? prev.unlockedSkins
+            : [...prev.unlockedSkins, skinId];
+          next.equippedSkin = skinId;
+        } else if (entitlement.entitlementType === 'hoverboard') {
+          const boardId = entitlement.itemId as HoverboardId;
+          next.unlockedHoverboards = prev.unlockedHoverboards.includes(boardId)
+            ? prev.unlockedHoverboards
+            : [...prev.unlockedHoverboards, boardId];
+          next.equippedHoverboard = boardId;
+        } else if (entitlement.entitlementType === 'tournament') {
+          const match = entitlement.itemId.match(/^tournament_(\d{4}-\d{2}-\d{2})$/);
+          if (match) {
+            next.enteredTournaments = {
+              ...prev.enteredTournaments,
+              [entitlement.gameId]: match[1],
+            };
+          }
+        } else if (entitlement.entitlementType === 'revive') {
+          next.consumables = {
+            ...prev.consumables,
+            runnerRevives: prev.consumables.runnerRevives + 1,
+          };
+        } else if (entitlement.entitlementType === 'arcade_item') {
+          const shopItem = ARCADE_SHOP_ITEMS.find((it) => it.id === entitlement.itemId);
+          if (shopItem?.isConsumable && shopItem.consumableKey) {
+            next.consumables = {
+              ...prev.consumables,
+              [shopItem.consumableKey]:
+                prev.consumables[shopItem.consumableKey] + (shopItem.consumableAmount || 1),
+            };
+          } else if (shopItem) {
+            const curr = prev.unlockedItems[shopItem.gameId] || [];
+            next.unlockedItems = {
+              ...prev.unlockedItems,
+              [shopItem.gameId]: curr.includes(shopItem.id) ? curr : [...curr, shopItem.id],
+            };
+            next.equippedItems = {
+              ...prev.equippedItems,
+              [shopItem.gameId]: {
+                ...(prev.equippedItems[shopItem.gameId] || {}),
+                [shopItem.category]: shopItem.id,
+              },
+            };
+          }
+        }
+        next.securityLogs = appendSecurityAudit(prev.securityLogs, {
+          category: 'payment',
+          status: 'verified',
+          message: `Recovered & fulfilled Pi U2A payment for ${entitlement.memo}.`,
+        });
+        persistSaveData(next);
+        return next;
+      });
+      showToast(`Resumed Pi payment: ${entitlement.memo}`);
+    });
     void initPiSdk().then((sdkReady) => {
       if (
         sdkReady &&
@@ -133,7 +196,8 @@ export default function App() {
         persistSaveData(idbData);
       }
     });
-  }, []);
+    return () => setOnEntitlementRecovered(null);
+  }, [showToast]);
 
   const updateSave = useCallback((updater: (prev: PlayerSaveData) => PlayerSaveData) => {
     setSave((prev) => {

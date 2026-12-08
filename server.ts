@@ -4,14 +4,21 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { resolveAuthoritativePiOffer, type AuthoritativePiOffer } from './src/game/catalog';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(__dirname, '.data');
 const LEADERBOARD_FILE = path.join(DATA_DIR, 'leaderboard.json');
+const PAYMENTS_FILE = path.join(DATA_DIR, 'payments.json');
 
 const APP_STUDIO_LOGIN_URL =
   'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
+const PI_API_BASE_URL = 'https://api.minepi.com';
+
+function getPiNetworkApiKey(): string {
+  return (process.env.PI_NETWORK_API_KEY || process.env.PI_API_KEY || '').trim();
+}
 
 const SESSION_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
@@ -57,9 +64,75 @@ interface VerifiedSessionPayload {
   jti: string;
 }
 
+interface PaymentOrderRecord {
+  orderId: string;
+  uid: string;
+  gameId: string;
+  itemId: string;
+  amount: number;
+  memo: string;
+  direction: 'user_to_app';
+  paymentId?: string;
+  txid?: string;
+  status: 'prepared' | 'approving' | 'approved' | 'completing' | 'completed';
+  granted: boolean;
+  entitlement?: AuthoritativePiOffer;
+  createdAt: string;
+  completedAt?: string;
+}
+
+interface PiPlatformPayment {
+  identifier?: string;
+  user_uid?: string;
+  amount?: number;
+  memo?: string;
+  direction?: string;
+  metadata?: Record<string, unknown>;
+  transaction?: {
+    txid?: string;
+    verified?: boolean;
+  } | null;
+  status?: {
+    developer_approved?: boolean;
+    transaction_verified?: boolean;
+    developer_completed?: boolean;
+    cancelled?: boolean;
+    user_cancelled?: boolean;
+  };
+}
+
 const revokedSessionJtis = new Set<string>();
 const ipWindowMap = new Map<string, { count: number; resetAt: number }>();
 const usedNonces = new Set<string>();
+let inMemoryPaymentsCache: PaymentOrderRecord[] | null = null;
+
+function readPayments(): PaymentOrderRecord[] {
+  if (inMemoryPaymentsCache) return inMemoryPaymentsCache;
+  try {
+    if (!fs.existsSync(PAYMENTS_FILE)) {
+      inMemoryPaymentsCache = [];
+      return inMemoryPaymentsCache;
+    }
+    const raw = fs.readFileSync(PAYMENTS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    inMemoryPaymentsCache = Array.isArray(parsed) ? (parsed as PaymentOrderRecord[]) : [];
+    return inMemoryPaymentsCache;
+  } catch {
+    inMemoryPaymentsCache = [];
+    return inMemoryPaymentsCache;
+  }
+}
+
+function writePayments(records: PaymentOrderRecord[]): void {
+  const trimmed = records.slice(-500);
+  inMemoryPaymentsCache = trimmed;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(PAYMENTS_FILE, JSON.stringify(trimmed, null, 2));
+  } catch {
+    // Ignore disk write failure on read-only environments; inMemoryPaymentsCache preserves idempotency
+  }
+}
 
 function createAppSessionToken(user: { uid: string; username: string }): string {
   const now = Date.now();
@@ -194,7 +267,7 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      piConfigured: Boolean(process.env.PI_API_KEY),
+      piConfigured: Boolean(getPiNetworkApiKey()),
       antiCheatActive: true,
     });
   });
@@ -385,90 +458,382 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
     res.json({ ok: true, entry });
   });
 
-  app.post('/api/pi/approve', async (req, res) => {
+  async function fetchPiPaymentById(paymentId: string, apiKey: string): Promise<PiPlatformPayment> {
+    const piRes = await fetch(`${PI_API_BASE_URL}/v2/payments/${encodeURIComponent(paymentId)}`, {
+      method: 'GET',
+      headers: { Authorization: `Key ${apiKey}` },
+    });
+    if (!piRes.ok) {
+      const errText = await piRes.text().catch(() => '');
+      throw new Error(`Pi Platform payment lookup failed (${piRes.status}): ${errText || 'Not found'}`);
+    }
+    return (await piRes.json()) as PiPlatformPayment;
+  }
+
+  function validatePiPaymentAgainstCatalog(
+    piPayment: PiPlatformPayment,
+    verifiedUid: string,
+    existingOrders: PaymentOrderRecord[],
+  ): { ok: true; offer: AuthoritativePiOffer; matchedOrder?: PaymentOrderRecord } | { ok: false; status: number; error: string } {
+    if (piPayment.direction !== 'user_to_app') {
+      return { ok: false, status: 400, error: 'Unsupported payment direction (expected user_to_app).' };
+    }
+    if (!piPayment.user_uid || piPayment.user_uid !== verifiedUid) {
+      return { ok: false, status: 403, error: 'Payment user_uid does not match authenticated Pioneer.' };
+    }
+    if (piPayment.status?.cancelled || piPayment.status?.user_cancelled) {
+      return { ok: false, status: 409, error: 'Payment was cancelled.' };
+    }
+
+    const metaGameId = typeof piPayment.metadata?.gameId === 'string' ? piPayment.metadata.gameId : '';
+    const metaItemId = typeof piPayment.metadata?.itemId === 'string' ? piPayment.metadata.itemId : '';
+    const offer = resolveAuthoritativePiOffer(metaGameId, metaItemId);
+    if (!offer) {
+      return { ok: false, status: 400, error: 'Unknown or unpurchasable product metadata on payment.' };
+    }
+
+    if (typeof piPayment.amount !== 'number' || Math.abs(piPayment.amount - offer.amount) > 1e-6) {
+      return { ok: false, status: 400, error: 'Payment amount does not match authoritative catalog price.' };
+    }
+
+    const orderId = typeof piPayment.metadata?.orderId === 'string' ? piPayment.metadata.orderId : '';
+    let matchedOrder: PaymentOrderRecord | undefined;
+    if (orderId) {
+      matchedOrder = existingOrders.find((o) => o.orderId === orderId);
+      if (matchedOrder) {
+        if (matchedOrder.uid !== verifiedUid) {
+          return { ok: false, status: 403, error: 'Order ownership mismatch.' };
+        }
+        if (
+          matchedOrder.gameId !== offer.gameId ||
+          matchedOrder.itemId !== offer.itemId ||
+          Math.abs(matchedOrder.amount - offer.amount) > 1e-6
+        ) {
+          return { ok: false, status: 400, error: 'Payment metadata mismatch against prepared order.' };
+        }
+      }
+    }
+
+    return { ok: true, offer, matchedOrder };
+  }
+
+  /**
+   * Prepare a server-authoritative U2A payment order before calling Pi.createPayment()
+   */
+  app.post('/api/pi/payments/prepare', (req: Request, res: Response) => {
     const clientIp = req.ip || 'unknown';
-    if (!checkRateLimit(`pi:${clientIp}`, 15, 60_000)) {
+    if (!checkRateLimit(`pi:${clientIp}`, 25, 60_000)) {
       res.status(429).json({ error: 'Too many payment requests. Please wait a moment.' });
       return;
     }
 
-    const { paymentId } = req.body || {};
-    if (typeof paymentId !== 'string' || !PI_ID_REGEX.test(paymentId.trim())) {
+    const verifiedUser = getAuthenticatedPiUser(req);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Pi authentication is required before initiating payments.' });
+      return;
+    }
+
+    const gameId = typeof req.body?.gameId === 'string' ? req.body.gameId.trim() : '';
+    const itemId = typeof req.body?.itemId === 'string' ? req.body.itemId.trim() : '';
+    const offer = resolveAuthoritativePiOffer(gameId, itemId);
+    if (!offer) {
+      res.status(400).json({ error: 'Invalid or unavailable Pi Arcade item.' });
+      return;
+    }
+
+    const orderId = `ord_${crypto.randomBytes(12).toString('hex')}`;
+    const orders = readPayments();
+    const record: PaymentOrderRecord = {
+      orderId,
+      uid: verifiedUser.uid,
+      gameId: offer.gameId,
+      itemId: offer.itemId,
+      amount: offer.amount,
+      memo: offer.memo,
+      direction: 'user_to_app',
+      status: 'prepared',
+      granted: false,
+      entitlement: offer,
+      createdAt: new Date().toISOString(),
+    };
+    orders.push(record);
+    writePayments(orders);
+
+    res.json({
+      orderId,
+      amount: offer.amount,
+      memo: offer.memo,
+      metadata: {
+        orderId,
+        gameId: offer.gameId,
+        itemId: offer.itemId,
+        direction: 'user_to_app',
+      },
+    });
+  });
+
+  app.get('/api/pi/payments/entitlements', (req: Request, res: Response) => {
+    const verifiedUser = getAuthenticatedPiUser(req);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    const orders = readPayments();
+    const completed = orders
+      .filter((o) => o.uid === verifiedUser.uid && o.status === 'completed' && o.granted)
+      .map((o) => ({
+        orderId: o.orderId,
+        paymentId: o.paymentId,
+        txid: o.txid,
+        gameId: o.gameId,
+        itemId: o.itemId,
+        amount: o.amount,
+        entitlement: o.entitlement,
+        completedAt: o.completedAt,
+      }));
+    res.json({ entitlements: completed });
+  });
+
+  async function handleApprovePayment(req: Request, res: Response) {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(`pi:${clientIp}`, 20, 60_000)) {
+      res.status(429).json({ error: 'Too many payment requests. Please wait a moment.' });
+      return;
+    }
+
+    const verifiedUser = getAuthenticatedPiUser(req);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Pi authentication is required for payment approval.' });
+      return;
+    }
+
+    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
+    if (!PI_ID_REGEX.test(paymentId)) {
       res.status(400).json({ error: 'Invalid Pi paymentId format' });
       return;
     }
 
-    const apiKey = process.env.PI_API_KEY;
+    const apiKey = getPiNetworkApiKey();
     if (!apiKey) {
       res.status(503).json({
-        error: 'PI_API_KEY is not configured on the server. Set PI_API_KEY in environment secrets for live Pi payment approval.',
+        error: 'PI_NETWORK_API_KEY is not configured on the server. Set PI_NETWORK_API_KEY in environment secrets.',
       });
       return;
     }
 
-    try {
-      const piRes = await fetch(`https://api.minepi.com/v2/payments/${encodeURIComponent(paymentId.trim())}/approve`, {
-        method: 'POST',
-        headers: { Authorization: `Key ${apiKey}` },
-      });
-      if (!piRes.ok) {
-        const text = await piRes.text();
-        res.status(piRes.status).json({ error: text || 'Pi approval failed' });
+    const orders = readPayments();
+    const existingByPayment = orders.find((o) => o.paymentId === paymentId);
+    if (existingByPayment) {
+      if (existingByPayment.uid !== verifiedUser.uid) {
+        res.status(403).json({ error: 'Payment belongs to another Pioneer.' });
         return;
       }
-      const data = await piRes.json();
-      res.json(data);
+      if (existingByPayment.status === 'approved' || existingByPayment.status === 'completed') {
+        res.json({ ok: true, alreadyApproved: true, paymentId, status: existingByPayment.status });
+        return;
+      }
+    }
+
+    try {
+      const piPayment = await fetchPiPaymentById(paymentId, apiKey);
+      const validation = validatePiPaymentAgainstCatalog(piPayment, verifiedUser.uid, orders);
+      if (validation.ok === false) {
+        res.status(validation.status).json({ error: validation.error });
+        return;
+      }
+
+      // Persist paymentId before calling approve (idempotency anchor)
+      let targetOrder = existingByPayment || validation.matchedOrder;
+      if (!targetOrder) {
+        targetOrder = {
+          orderId: `ord_${crypto.randomBytes(12).toString('hex')}`,
+          uid: verifiedUser.uid,
+          gameId: validation.offer.gameId,
+          itemId: validation.offer.itemId,
+          amount: validation.offer.amount,
+          memo: validation.offer.memo,
+          direction: 'user_to_app',
+          paymentId,
+          status: 'approving',
+          granted: false,
+          entitlement: validation.offer,
+          createdAt: new Date().toISOString(),
+        };
+        orders.push(targetOrder);
+      } else {
+        targetOrder.paymentId = paymentId;
+        targetOrder.status = 'approving';
+        targetOrder.entitlement = validation.offer;
+      }
+      writePayments(orders);
+
+      let approvedData: PiPlatformPayment = piPayment;
+      if (!piPayment.status?.developer_approved) {
+        const piRes = await fetch(`${PI_API_BASE_URL}/v2/payments/${encodeURIComponent(paymentId)}/approve`, {
+          method: 'POST',
+          headers: { Authorization: `Key ${apiKey}` },
+        });
+        if (!piRes.ok) {
+          const text = await piRes.text();
+          res.status(piRes.status).json({ error: text || 'Pi approval failed' });
+          return;
+        }
+        approvedData = (await piRes.json()) as PiPlatformPayment;
+      }
+
+      targetOrder.status = 'approved';
+      writePayments(orders);
+      res.json({ ok: true, payment: approvedData });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Pi API unreachable' });
     }
-  });
+  }
 
-  app.post('/api/pi/complete', async (req, res) => {
+  async function handleCompletePayment(req: Request, res: Response) {
     const clientIp = req.ip || 'unknown';
-    if (!checkRateLimit(`pi:${clientIp}`, 15, 60_000)) {
+    if (!checkRateLimit(`pi:${clientIp}`, 20, 60_000)) {
       res.status(429).json({ error: 'Too many payment requests. Please wait a moment.' });
       return;
     }
 
-    const { paymentId, txid } = req.body || {};
-    if (
-      typeof paymentId !== 'string' ||
-      typeof txid !== 'string' ||
-      !PI_ID_REGEX.test(paymentId.trim()) ||
-      !PI_ID_REGEX.test(txid.trim())
-    ) {
+    const verifiedUser = getAuthenticatedPiUser(req);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Pi authentication is required for payment completion.' });
+      return;
+    }
+
+    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId.trim() : '';
+    const txid = typeof req.body?.txid === 'string' ? req.body.txid.trim() : '';
+    if (!PI_ID_REGEX.test(paymentId) || !PI_ID_REGEX.test(txid)) {
       res.status(400).json({ error: 'Invalid paymentId or txid format' });
       return;
     }
 
-    const apiKey = process.env.PI_API_KEY;
+    const apiKey = getPiNetworkApiKey();
     if (!apiKey) {
       res.status(503).json({
-        error: 'PI_API_KEY is not configured on the server.',
+        error: 'PI_NETWORK_API_KEY is not configured on the server.',
       });
       return;
     }
 
-    try {
-      const piRes = await fetch(`https://api.minepi.com/v2/payments/${encodeURIComponent(paymentId.trim())}/complete`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Key ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ txid: txid.trim() }),
-      });
-      if (!piRes.ok) {
-        const text = await piRes.text();
-        res.status(piRes.status).json({ error: text || 'Pi completion failed' });
+    const orders = readPayments();
+    const existingByPayment = orders.find((o) => o.paymentId === paymentId);
+    if (existingByPayment) {
+      if (existingByPayment.uid !== verifiedUser.uid) {
+        res.status(403).json({ error: 'Payment belongs to another Pioneer.' });
         return;
       }
-      const data = await piRes.json();
-      res.json(data);
+      if (existingByPayment.status === 'completed' && existingByPayment.granted) {
+        if (existingByPayment.txid === txid) {
+          res.json({
+            ok: true,
+            alreadyCompleted: true,
+            granted: false,
+            entitlement: existingByPayment.entitlement,
+          });
+          return;
+        }
+        res.status(409).json({ error: 'Payment already completed with a different transaction id.' });
+        return;
+      }
+    }
+
+    const txUsedElsewhere = orders.find((o) => o.txid === txid && o.paymentId !== paymentId);
+    if (txUsedElsewhere) {
+      res.status(409).json({ error: 'Transaction id has already been claimed by another payment.' });
+      return;
+    }
+
+    try {
+      const piPayment = await fetchPiPaymentById(paymentId, apiKey);
+      const validation = validatePiPaymentAgainstCatalog(piPayment, verifiedUser.uid, orders);
+      if (validation.ok === false) {
+        res.status(validation.status).json({ error: validation.error });
+        return;
+      }
+
+      if (!piPayment.status?.developer_approved) {
+        res.status(409).json({ error: 'Payment must be developer-approved before completion.' });
+        return;
+      }
+
+      if (piPayment.transaction?.txid && piPayment.transaction.txid !== txid) {
+        res.status(400).json({ error: 'Submitted txid does not match Pi Platform transaction.' });
+        return;
+      }
+
+      // Persist paymentId and txid before calling /complete
+      let targetOrder = existingByPayment || validation.matchedOrder;
+      if (!targetOrder) {
+        targetOrder = {
+          orderId: `ord_${crypto.randomBytes(12).toString('hex')}`,
+          uid: verifiedUser.uid,
+          gameId: validation.offer.gameId,
+          itemId: validation.offer.itemId,
+          amount: validation.offer.amount,
+          memo: validation.offer.memo,
+          direction: 'user_to_app',
+          paymentId,
+          txid,
+          status: 'completing',
+          granted: false,
+          entitlement: validation.offer,
+          createdAt: new Date().toISOString(),
+        };
+        orders.push(targetOrder);
+      } else {
+        targetOrder.paymentId = paymentId;
+        targetOrder.txid = txid;
+        targetOrder.status = 'completing';
+        targetOrder.entitlement = validation.offer;
+      }
+      writePayments(orders);
+
+      let completedData: PiPlatformPayment = piPayment;
+      if (!piPayment.status?.developer_completed) {
+        const piRes = await fetch(`${PI_API_BASE_URL}/v2/payments/${encodeURIComponent(paymentId)}/complete`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Key ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ txid }),
+        });
+        if (!piRes.ok) {
+          const text = await piRes.text();
+          res.status(piRes.status).json({ error: text || 'Pi completion failed' });
+          return;
+        }
+        completedData = (await piRes.json()) as PiPlatformPayment;
+      }
+
+      if (!completedData.status?.developer_completed || completedData.status?.transaction_verified === false) {
+        res.status(409).json({ error: 'Pi Platform did not verify completed transaction.' });
+        return;
+      }
+
+      const newlyGranted = !targetOrder.granted;
+      targetOrder.status = 'completed';
+      targetOrder.granted = true;
+      targetOrder.completedAt = targetOrder.completedAt || new Date().toISOString();
+      writePayments(orders);
+
+      res.json({
+        ok: true,
+        granted: newlyGranted,
+        entitlement: targetOrder.entitlement,
+        payment: completedData,
+      });
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Pi API unreachable' });
     }
-  });
+  }
+
+  app.post('/api/pi/approve', handleApprovePayment);
+  app.post('/api/pi/payments/approve', handleApprovePayment);
+  app.post('/api/pi/complete', handleCompletePayment);
+  app.post('/api/pi/payments/complete', handleCompletePayment);
 
   if (options?.includeStaticAndVite === false) {
     return app;

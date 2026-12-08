@@ -1,4 +1,5 @@
 import { createGameplayHash, createNonce } from './integrity';
+import type { AuthoritativePiOffer } from '../game/catalog';
 import type { GameId, LeaderboardEntry, PiUser, RunRecord } from '../types/game';
 
 interface PiSDKPaymentData {
@@ -12,6 +13,17 @@ interface PiSDKPaymentCallbacks {
   onReadyForServerCompletion: (paymentId: string, txid: string) => void;
   onCancel: (paymentId: string) => void;
   onError: (error: Error, payment?: unknown) => void;
+}
+
+interface PiIncompletePayment {
+  identifier?: string;
+  transaction?: { txid?: string } | null;
+  status?: {
+    developer_approved?: boolean;
+    developer_completed?: boolean;
+    cancelled?: boolean;
+    user_cancelled?: boolean;
+  };
 }
 
 interface PiSDKWindow extends Window {
@@ -33,6 +45,16 @@ let paymentsScopeGranted = false;
 let inMemorySessionToken: string | null = null;
 let inMemoryVerifiedUser: { uid: string; username: string } | null = null;
 
+// Buffered incomplete payments discovered during Pi.authenticate before server session token is issued
+const pendingIncompletePayments: PiIncompletePayment[] = [];
+let entitlementRecoveredHandler: ((entitlement: AuthoritativePiOffer) => void) | null = null;
+
+export function setOnEntitlementRecovered(
+  handler: ((entitlement: AuthoritativePiOffer) => void) | null,
+): void {
+  entitlementRecoveredHandler = handler;
+}
+
 export function getSessionToken(): string | null {
   return inMemorySessionToken;
 }
@@ -45,6 +67,7 @@ export function clearPiSessionMemory(): void {
   inMemorySessionToken = null;
   inMemoryVerifiedUser = null;
   paymentsScopeGranted = false;
+  pendingIncompletePayments.length = 0;
 }
 
 export function isPiSdkLoaded(): boolean {
@@ -94,31 +117,73 @@ export async function initPiSdk(): Promise<boolean> {
   return piInitPromise;
 }
 
-async function handleIncompletePaymentFound(incompletePayment: unknown): Promise<void> {
+async function resumeIncompletePayment(payment: PiIncompletePayment): Promise<void> {
+  const paymentId = payment?.identifier;
+  if (!paymentId || !inMemorySessionToken) return;
+  if (payment.status?.cancelled || payment.status?.user_cancelled || payment.status?.developer_completed) {
+    return;
+  }
+
   try {
-    const payment = incompletePayment as { identifier?: string; transaction?: { txid?: string } };
-    if (payment?.identifier && payment?.transaction?.txid) {
-      await fetch('/api/pi/complete', {
+    if (!payment.status?.developer_approved) {
+      await fetch('/api/pi/approve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+          Authorization: `Bearer ${inMemorySessionToken}`,
         },
-        body: JSON.stringify({ paymentId: payment.identifier, txid: payment.transaction.txid }),
+        body: JSON.stringify({ paymentId }),
       });
     }
+
+    const txid = payment.transaction?.txid;
+    if (txid && !payment.status?.developer_completed) {
+      const completeRes = await fetch('/api/pi/complete', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${inMemorySessionToken}`,
+        },
+        body: JSON.stringify({ paymentId, txid }),
+      });
+      if (completeRes.ok) {
+        const body = (await completeRes.json().catch(() => ({}))) as {
+          granted?: boolean;
+          entitlement?: AuthoritativePiOffer;
+        };
+        if (body.granted && body.entitlement && entitlementRecoveredHandler) {
+          entitlementRecoveredHandler(body.entitlement);
+        }
+      }
+    }
   } catch {
-    // Ignore incomplete payment cleanup failure
+    // Incomplete payment cleanup is best-effort and idempotent on next auth
+  }
+}
+
+async function flushIncompletePayments(): Promise<void> {
+  while (pendingIncompletePayments.length > 0 && inMemorySessionToken) {
+    const next = pendingIncompletePayments.shift();
+    if (next) {
+      await resumeIncompletePayment(next);
+    }
+  }
+}
+
+function handleIncompletePaymentFound(incompletePayment: unknown): void {
+  const payment = incompletePayment as PiIncompletePayment;
+  if (!payment?.identifier) return;
+  if (inMemorySessionToken) {
+    void resumeIncompletePayment(payment);
+  } else {
+    pendingIncompletePayments.push(payment);
   }
 }
 
 /**
- * STEP 1 & STEP 2:
- * 1. Awaits Pi.init({ version: "2.0" })
- * 2. Calls Pi.authenticate(["username"], onIncompletePaymentFound)
- * 3. Extracts ONLY accessToken (ignoring browser uid/username) and exchanges it via POST /api/pi/auth/login
- *    (with a static-host fallback ONLY when /api/pi/auth/login is unavailable, guaranteeing 1 exchange per login)
- * 4. Keeps the sessionToken in JS memory and returns the verified user identity.
+ * Authenticates the Pioneer with ['username', 'payments'] for U2A payments & @username display,
+ * exchanges ONLY accessToken with the backend (/api/pi/auth/login -> App Studio),
+ * keeps sessionToken strictly in memory, and resumes any incomplete payments through the backend.
  */
 export async function authenticateWithPi(): Promise<PiUser> {
   if (!navigator.onLine) {
@@ -129,13 +194,14 @@ export async function authenticateWithPi(): Promise<PiUser> {
     throw new Error('Pi Browser SDK is unavailable here. Open inside the Pi Browser (pinet.com) or play Offline.');
   }
   const win = window as PiSDKWindow;
-  const authResult = await win.Pi!.authenticate(['username'], handleIncompletePaymentFound);
+  const authResult = await win.Pi!.authenticate(['username', 'payments'], handleIncompletePaymentFound);
+  paymentsScopeGranted = true;
+
   const accessToken = authResult?.accessToken;
   if (typeof accessToken !== 'string' || !accessToken.trim()) {
     throw new Error('Pi authentication did not return a valid access token.');
   }
 
-  // Exchange accessToken server-side with App Studio (never send browser uid/username)
   let res = await fetch('/api/pi/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -144,7 +210,6 @@ export async function authenticateWithPi(): Promise<PiUser> {
 
   const contentType = res.headers.get('content-type') || '';
   if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
-    // Deployed as static frontend without Express backend: exchange directly once from browser
     res = await fetch(APP_STUDIO_LOGIN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -168,6 +233,8 @@ export async function authenticateWithPi(): Promise<PiUser> {
     username: payload.user.username,
   };
 
+  await flushIncompletePayments();
+
   return {
     uid: payload.user.uid,
     username: payload.user.username,
@@ -190,43 +257,61 @@ export async function logoutPiSession(): Promise<void> {
 }
 
 /**
- * Strictly merchant-only Pi payment via official Pi.createPayment().
- * Peer-to-peer user transfers are never initiated to prevent 419/escrow fraud.
+ * Strictly merchant-only User-to-App (U2A) Pi payment via official Pi.createPayment().
+ * Amounts, memos, and entitlements are prepared and validated exclusively on the server.
  */
 export async function createPiTestnetPayment(params: {
   amount: number;
   memo: string;
   gameId: GameId;
   itemId: string;
-}): Promise<{ paymentId: string; txid: string }> {
+}): Promise<{ paymentId: string; txid: string; entitlement?: AuthoritativePiOffer }> {
   if (!navigator.onLine) {
     throw new Error('Internet connection required for Pi Network payments.');
-  }
-  if (!Number.isFinite(params.amount) || params.amount <= 0 || params.amount > 100) {
-    throw new Error('Invalid Pi payment amount.');
   }
   const initialized = await initPiSdk();
   if (!initialized) {
     throw new Error('Official Pi payments require Pi Browser. Earn local Training Coins offline anytime.');
   }
-  const win = window as PiSDKWindow;
 
-  if (!paymentsScopeGranted) {
-    await win.Pi!.authenticate(['username', 'payments'], handleIncompletePaymentFound);
-    paymentsScopeGranted = true;
+  if (!inMemorySessionToken || !paymentsScopeGranted) {
+    await authenticateWithPi();
   }
+
+  // Request server-authoritative order amount, memo & metadata
+  const prepRes = await fetch('/api/pi/payments/prepare', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${inMemorySessionToken}`,
+    },
+    body: JSON.stringify({
+      gameId: params.gameId,
+      itemId: params.itemId,
+    }),
+  });
+
+  const prepPayload = (await prepRes.json().catch(() => ({}))) as {
+    error?: string;
+    orderId?: string;
+    amount?: number;
+    memo?: string;
+    metadata?: Record<string, unknown>;
+  };
+
+  if (!prepRes.ok || typeof prepPayload.amount !== 'number' || !prepPayload.memo || !prepPayload.metadata) {
+    throw new Error(prepPayload.error || 'Unable to prepare Pi payment order on server.');
+  }
+
+  const win = window as PiSDKWindow;
 
   return new Promise((resolve, reject) => {
     let settled = false;
     win.Pi!.createPayment(
       {
-        amount: Number(params.amount.toFixed(4)),
-        memo: params.memo.slice(0, 120),
-        metadata: {
-          gameId: params.gameId,
-          itemId: params.itemId,
-          merchantFlow: 'official_pi_arcade_global',
-        },
+        amount: prepPayload.amount!,
+        memo: prepPayload.memo!,
+        metadata: prepPayload.metadata!,
       },
       {
         onReadyForServerApproval: async (paymentId: string) => {
@@ -235,7 +320,7 @@ export async function createPiTestnetPayment(params: {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+                Authorization: `Bearer ${inMemorySessionToken}`,
               },
               body: JSON.stringify({ paymentId }),
             });
@@ -256,17 +341,20 @@ export async function createPiTestnetPayment(params: {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                ...(inMemorySessionToken ? { Authorization: `Bearer ${inMemorySessionToken}` } : {}),
+                Authorization: `Bearer ${inMemorySessionToken}`,
               },
               body: JSON.stringify({ paymentId, txid }),
             });
+            const body = (await res.json().catch(() => ({}))) as {
+              error?: string;
+              entitlement?: AuthoritativePiOffer;
+            };
             if (!res.ok) {
-              const errBody = await res.json().catch(() => ({}));
-              throw new Error(errBody.error || 'Server payment completion failed');
+              throw new Error(body.error || 'Server payment completion failed');
             }
             if (!settled) {
               settled = true;
-              resolve({ paymentId, txid });
+              resolve({ paymentId, txid, entitlement: body.entitlement });
             }
           } catch (err) {
             if (!settled) {
@@ -333,7 +421,6 @@ export async function syncRunsToServer(
         }),
       });
       if (res.ok || res.status === 409) {
-        // 409 = already synced / duplicate nonce
         syncedIds.push(run.id);
       }
     } catch {
