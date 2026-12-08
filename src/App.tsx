@@ -239,7 +239,8 @@ export default function App() {
   const handlePiLogin = async () => {
     if (piAuthStatus === 'signing_in') return;
     if (!isPiSdkLoaded()) {
-      const msg = 'Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app';
+      const diag = detectPiBrowser();
+      const msg = `Pi SDK missing - open in Pi Browser (https://apppiarcadegamin2281.pinet.com). Pi exists: ${diag.hasWindowPi} | Origin: ${diag.origin}`;
       setPiSdkStatus('missing');
       setPiAuthStatus('error');
       setPiAuthError(msg);
@@ -299,7 +300,7 @@ export default function App() {
     }
     const verified = getVerifiedPiUser();
     if (!piSessionVerified || !verified) {
-      showToast('Tap "Sign in with Pi" first, then tap 0.1 Testnet π Challenge.');
+      showToast('Sign in first');
       return;
     }
 
@@ -712,15 +713,7 @@ export default function App() {
                   isVerifiedPiUser ? 'text-amber-400' : 'text-slate-950'
                 }`}
               />
-              <span className="max-w-[108px] truncate">
-                {piAuthStatus === 'signing_in'
-                  ? 'Signing in...'
-                  : piAuthStatus === 'error'
-                    ? 'Retry Pi'
-                    : isVerifiedPiUser
-                      ? displayName
-                      : 'Sign in π'}
-              </span>
+              <span className="max-w-[140px] truncate">{authButtonText}</span>
             </button>
 
             <button
@@ -743,7 +736,15 @@ export default function App() {
               {isOnline && piSdkStatus === 'missing' && !isVerifiedPiUser && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-rose-400/40 bg-rose-950/35 px-4 py-3">
                   <div className="text-xs text-rose-100 break-words">
-                    Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app
+                    <div>
+                      Pi SDK missing - open in Pi Browser via PiNet URL:{' '}
+                      <span className="font-mono-num font-semibold text-amber-300">
+                        https://apppiarcadegamin2281.pinet.com
+                      </span>
+                    </div>
+                    {piAuthError && (
+                      <div className="mt-1 text-rose-200 break-words">{piAuthError}</div>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -760,8 +761,11 @@ export default function App() {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-amber-400/40 bg-[#1B1038] px-4 py-3">
                   <div className="text-xs text-slate-200 min-w-0">
                     <div>
-                      <span className="font-semibold text-amber-300">Pi Pioneer Auth: </span>
-                      Tap Sign in with Pi to unlock Metro Runner 3D Challenge (0.1 Testnet π).
+                      <span className="font-semibold text-amber-300">Tap Sign in with Pi: </span>
+                      Unlock Metro Runner 3D Challenge (0.1 Testnet π).
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-400 break-all">
+                      PiNet URL: https://apppiarcadegamin2281.pinet.com
                     </div>
                     {piAuthInfo && (
                       <div className="mt-1 text-cyan-300 break-words">{piAuthInfo}</div>

@@ -2,9 +2,10 @@ import { createGameplayHash, createNonce } from './integrity';
 import type { GameId, LeaderboardEntry, PiUser, RunRecord } from '../types/game';
 
 const VERCEL_BACKEND_ORIGIN = 'https://arcade-rho-two.vercel.app';
+const PINET_APP_URL = 'https://apppiarcadegamin2281.pinet.com';
 const APP_STUDIO_LOGIN_URL =
   'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
-const PI_AUTH_TIMEOUT_MS = 15_000;
+const PI_AUTH_TIMEOUT_MS = 10_000;
 export const CHALLENGE_PRODUCT_ID = 'metro-runner-3d-challenge';
 
 export function getPiApiUrl(apiPath: string): string {
@@ -37,8 +38,9 @@ interface PiIncompletePayment {
 }
 
 interface PiSDKWindow extends Window {
-  __piInitDone?: boolean;
+  __piDone?: boolean;
   __piInitPromise?: Promise<void>;
+  __authBusy?: boolean;
   __pendingPayment?: string | null;
   __pendingPaymentTxid?: string | null;
   Pi?: {
@@ -51,7 +53,6 @@ interface PiSDKWindow extends Window {
   };
 }
 
-let __authBusy = false;
 let paymentsScopeGranted = false;
 
 // Session tokens & verified identity live strictly in memory (never localStorage/sessionStorage)
@@ -82,6 +83,7 @@ export function clearPiSessionMemory(): void {
   paymentsScopeGranted = false;
   if (typeof window !== 'undefined') {
     const win = window as PiSDKWindow;
+    win.__authBusy = false;
     win.__pendingPayment = null;
     win.__pendingPaymentTxid = null;
   }
@@ -91,15 +93,17 @@ export function detectPiBrowser(): {
   hasWindowPi: boolean;
   isPiBrowser: boolean;
   userAgent: string;
+  origin: string;
 } {
   if (typeof window === 'undefined') {
-    return { hasWindowPi: false, isPiBrowser: false, userAgent: '' };
+    return { hasWindowPi: false, isPiBrowser: false, userAgent: '', origin: '' };
   }
   const win = window as PiSDKWindow;
   const userAgent = navigator.userAgent || '';
   const hasWindowPi = Boolean(win.Pi);
   const isPiBrowser = /PiBrowser|Pi Network/i.test(userAgent) || hasWindowPi;
-  return { hasWindowPi, isPiBrowser, userAgent };
+  const origin = window.location.origin || '';
+  return { hasWindowPi, isPiBrowser, userAgent, origin };
 }
 
 export function isPiSdkLoaded(): boolean {
@@ -108,20 +112,20 @@ export function isPiSdkLoaded(): boolean {
 }
 
 /**
- * Strictly single-use Pi SDK initialization guarded on window.__piInitDone.
- * Never passes sandbox. Never re-initializes on tap or in a useEffect loop.
+ * Strictly single-use Pi SDK initialization guarded on window.__piDone.
+ * Called ONLY inside tap handlers, never on page load. No sandbox parameter.
  */
-export async function ensurePiInit(): Promise<void> {
+export async function ensurePiInitOnce(): Promise<void> {
   if (typeof window === 'undefined') throw new Error('Window unavailable');
   const win = window as PiSDKWindow;
-  if (win.__piInitDone) return;
+  if (win.__piDone) return;
   if (!win.Pi) {
-    throw new Error('Pi SDK not loaded');
+    throw new Error('Pi SDK missing - open in Pi Browser');
   }
   if (!win.__piInitPromise) {
     win.__piInitPromise = Promise.resolve(win.Pi.init({ version: '2.0' }))
       .then(() => {
-        win.__piInitDone = true;
+        win.__piDone = true;
       })
       .catch((err) => {
         win.__piInitPromise = undefined;
@@ -146,32 +150,32 @@ function onIncompletePaymentFound(p: unknown): void {
   }
 }
 
-async function parseJsonApiResponse<T extends Record<string, unknown>>(
-  res: Response,
-  fallbackError: string,
-): Promise<T> {
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  if (res.status === 404 || !contentType.includes('application/json')) {
-    throw new Error('Backend not deployed yet');
+async function exchangeBackendSession(accessToken: string): Promise<string | null> {
+  try {
+    const res = await fetch(getPiApiUrl('/api/pi/auth/login'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken }),
+    });
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || !contentType.includes('application/json')) return null;
+    const payload = (await res.json().catch(() => null)) as { sessionToken?: string } | null;
+    return payload?.sessionToken || null;
+  } catch (err) {
+    console.warn('[PiAuth] /api/pi/auth/login unavailable:', err);
+    return null;
   }
-  const payload = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('Backend not deployed yet');
-  }
-  if (!res.ok) {
-    throw new Error(payload.error || `${fallbackError} (HTTP ${res.status})`);
-  }
-  return payload;
 }
 
 async function resumePayment(paymentId: string, txid?: string | null): Promise<void> {
   if (!paymentId) return;
   const win = window as PiSDKWindow;
   try {
-    if (!inMemoryBackendSessionToken) {
-      console.warn('[PiAuth] Skipping pending payment resume because backend session is not active.');
-      return;
+    if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
+      inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
     }
+    if (!inMemoryBackendSessionToken) return;
+
     const res = await fetch(getPiApiUrl('/api/pi/resume'), {
       method: 'POST',
       headers: {
@@ -183,10 +187,7 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
         ...(txid ? { txid } : {}),
       }),
     });
-    if (!res.ok) {
-      console.warn('[PiAuth] Pending payment resume returned HTTP', res.status);
-      return;
-    }
+    if (!res.ok) return;
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json')) return;
     const data = (await res.json().catch(() => ({}))) as {
@@ -203,46 +204,31 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
   }
 }
 
-async function exchangeBackendSession(accessToken: string): Promise<string | null> {
-  try {
-    const res = await fetch(getPiApiUrl('/api/pi/auth/login'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accessToken }),
-    });
-    const payload = await parseJsonApiResponse<{ sessionToken?: string }>(
-      res,
-      'Backend session exchange failed',
-    );
-    return payload.sessionToken || null;
-  } catch (err) {
-    console.warn('[PiAuth] /api/pi/auth/login unavailable or returned error:', err);
-    return null;
-  }
+function buildDiagnosticsSuffix(): string {
+  const { hasWindowPi, userAgent, origin } = detectPiBrowser();
+  const shortUa = userAgent.slice(0, 80);
+  return `Pi exists: ${hasWindowPi} | Origin: ${origin} | UA: ${shortUa}`;
 }
 
 /**
- * Tap-only Pi Sign-In:
- * - Never auto-called on page load.
- * - Checks window.Pi + Pi Browser immediately (no 15s wait in Chrome).
- * - Initializes Pi SDK strictly once via ensurePiInit().
- * - Uses sync non-blocking onIncompletePaymentFound().
- * - Verifies accessToken directly with Pi App Studio and exchanges backend session.
- * - Resumes any pending incomplete payment ONLY AFTER auth succeeds, non-blocking.
+ * Tap-only Pi Sign-In (Popup 1):
+ * - Guarded by window.__authBusy.
+ * - 10-second timeout resets to Try Pi Sign In Again and points to PiNet URL.
+ * - Single Pi.init({ version: "2.0" }) via ensurePiInitOnce().
+ * - Sync non-blocking onIncompletePaymentFound().
+ * - Verifies accessToken strictly via App Studio backend; keeps sessionToken in memory only.
+ * - Resumes incomplete payment ONLY AFTER auth succeeds, non-blocking.
  */
 export async function signInWithPi(onStatus?: (msg: string) => void): Promise<PiUser> {
-  if (__authBusy) {
-    throw new Error('Sign-in is already waiting for Pi Browser response.');
+  const win = window as PiSDKWindow;
+  if (win.__authBusy) {
+    throw new Error('Sign-in is already waiting for Pi popup.');
   }
 
-  const win = window as PiSDKWindow;
-  const { hasWindowPi, isPiBrowser, userAgent } = detectPiBrowser();
+  const diag = detectPiBrowser();
   console.log('[PiAuth] signInWithPi:', {
-    hasWindowPi,
-    isPiBrowser,
-    userAgent,
-    initDone: Boolean(win.__piInitDone),
-    origin: typeof window !== 'undefined' ? window.location.origin : '',
+    ...diag,
+    piDone: Boolean(win.__piDone),
   });
 
   if (!navigator.onLine) {
@@ -251,24 +237,24 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
 
   if (!win.Pi) {
     throw new Error(
-      'Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app',
+      `Pi SDK missing - open in Pi Browser (${PINET_APP_URL}). ${buildDiagnosticsSuffix()}`,
     );
   }
 
-  __authBusy = true;
+  win.__authBusy = true;
   onStatus?.('Waiting for Pi popup - approve in Pi Browser...');
 
   let timer: number | undefined;
   try {
-    await ensurePiInit();
+    await ensurePiInitOnce();
 
     const authPromise = win.Pi.authenticate(['username', 'payments'], onIncompletePaymentFound);
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = window.setTimeout(() => {
-        __authBusy = false;
+        win.__authBusy = false;
         reject(
           new Error(
-            'Pi did not answer. Are you in Pi Browser? URL must be https://arcade-rho-two.vercel.app - close Chrome, open Pi Browser, paste URL.',
+            `Pi did not answer - test via PiNet URL below not typed Vercel URL (${PINET_APP_URL}). ${buildDiagnosticsSuffix()}`,
           ),
         );
       }, PI_AUTH_TIMEOUT_MS);
@@ -316,10 +302,10 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
       username: appStudioData.user.username.trim().replace(/^@/, ''),
     };
 
-    // Exchange backend HMAC session token for /api/pi/payments/* (does not block login if backend not deployed yet)
+    // Exchange backend session token in background/non-fatal manner for payment completion verification
     inMemoryBackendSessionToken = await exchangeBackendSession(cleanAccessToken);
 
-    // AFTER login succeeds, resume any incomplete payment non-blockingly
+    // Resume incomplete payment ONLY AFTER auth succeeds, non-blocking
     if (win.__pendingPayment) {
       void resumePayment(win.__pendingPayment, win.__pendingPaymentTxid).catch(() => {});
     }
@@ -337,16 +323,16 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
     console.error('PI AUTH ERROR:', msg, err);
 
     if (
-      msg.includes('Open this exact URL in Pi Browser') ||
-      msg.includes('Pi did not answer.') ||
+      msg.includes('Pi did not answer - test via PiNet URL') ||
+      msg.includes('Pi SDK missing - open in Pi Browser') ||
       msg.includes('Offline mode active.')
     ) {
       throw new Error(msg);
     }
-    throw new Error(`Sign-in failed: ${msg} - Code: ${code} - Tap again in Pi Browser.`);
+    throw new Error(`Sign-in failed: ${msg} (code: ${code}). ${buildDiagnosticsSuffix()}`);
   } finally {
     if (timer !== undefined) window.clearTimeout(timer);
-    __authBusy = false;
+    win.__authBusy = false;
   }
 }
 
@@ -365,133 +351,110 @@ export async function logoutPiSession(): Promise<void> {
 }
 
 /**
- * User-to-App Pi Testnet Payment ONLY for Metro Runner 3D Challenge (0.1 Testnet π):
- * - Never calls Pi.createPayment unless verified session exists.
- * - Never removes Pi's Share popup.
+ * Payment Popup 2 — Metro Runner 3D Challenge (0.1 Testnet π):
+ * - Requires verified sign-in (sessionToken in memory).
+ * - Calls Pi.createPayment DIRECTLY on tap (no pre-flight /create blocking Popup 2).
+ * - onReadyForServerApproval calls POST /api/pi/payments/approve safely (never blocks popup).
+ * - onReadyForServerCompletion calls POST /api/pi/payments/complete; unlocks ONLY when completed === true.
  */
 export async function payMetroRunnerChallenge(): Promise<{
   paymentId: string;
   txid: string;
-  granted: boolean;
+  completed: boolean;
 }> {
   if (!navigator.onLine) {
     throw new Error('Internet connection required for 0.1 Testnet π Challenge.');
   }
   const win = window as PiSDKWindow;
   if (!win.Pi) {
-    throw new Error(
-      'Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app',
-    );
+    throw new Error(`Pi SDK missing - open in Pi Browser (${PINET_APP_URL}).`);
   }
   if (!inMemoryAppStudioToken || !inMemoryVerifiedUser || !paymentsScopeGranted) {
-    throw new Error('Tap "Sign in with Pi" first before starting the 0.1 Testnet π Challenge.');
+    throw new Error('Sign in first');
   }
 
-  await ensurePiInit();
-
-  if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
-    inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
-  }
-  if (!inMemoryBackendSessionToken) {
-    throw new Error('Backend not deployed yet');
-  }
-
-  let createRes: Response;
-  try {
-    createRes = await fetch(getPiApiUrl('/api/pi/payments/create'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${inMemoryBackendSessionToken}`,
-      },
-      body: JSON.stringify({ product: CHALLENGE_PRODUCT_ID }),
-    });
-  } catch {
-    throw new Error('Backend not deployed yet');
-  }
-
-  const order = await parseJsonApiResponse<{
-    paymentId?: string;
-    amount?: number;
-    memo?: string;
-    metadata?: Record<string, unknown>;
-  }>(createRes, 'Unable to create Pi Testnet payment');
-
-  if (
-    typeof order.amount !== 'number' ||
-    typeof order.memo !== 'string' ||
-    !order.metadata ||
-    typeof order.metadata !== 'object'
-  ) {
-    throw new Error('Payment backend returned an invalid Challenge order.');
-  }
-
-  const localOrderId = order.paymentId;
+  await ensurePiInitOnce();
 
   return new Promise((resolve, reject) => {
     let settled = false;
 
     win.Pi!.createPayment(
       {
-        amount: order.amount!,
-        memo: order.memo!,
-        metadata: order.metadata!,
+        amount: 0.1,
+        memo: 'Metro Runner 3D Challenge',
+        metadata: {
+          product: CHALLENGE_PRODUCT_ID,
+          game: 'Metro Runner 3D',
+          type: 'challenge',
+        },
       },
       {
         onReadyForServerApproval: async (paymentId: string) => {
           try {
-            let res: Response;
-            try {
-              res = await fetch(getPiApiUrl('/api/pi/payments/approve'), {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${inMemoryBackendSessionToken}`,
-                },
-                body: JSON.stringify({ paymentId }),
-              });
-            } catch {
-              throw new Error('Backend not deployed yet');
+            if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
+              inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
             }
-            await parseJsonApiResponse<{ approved?: boolean }>(res, 'Server payment approval failed');
-          } catch (err) {
-            if (!settled) {
-              settled = true;
-              reject(err instanceof Error ? err : new Error('Server payment approval failed'));
+            const res = await fetch(getPiApiUrl('/api/pi/payments/approve'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(inMemoryBackendSessionToken
+                  ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
+                  : {}),
+              },
+              body: JSON.stringify({ paymentId }),
+            });
+            if (!res.ok) {
+              console.log('approve backend returned HTTP', res.status);
             }
+          } catch (e) {
+            console.log('approve backend missing', e);
           }
         },
         onReadyForServerCompletion: async (paymentId: string, txid: string) => {
           try {
-            let res: Response;
-            try {
-              res = await fetch(getPiApiUrl('/api/pi/payments/complete'), {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${inMemoryBackendSessionToken}`,
-                },
-                body: JSON.stringify({ paymentId, txid }),
-              });
-            } catch {
-              throw new Error('Backend not deployed yet');
+            if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
+              inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
             }
-            const completed = await parseJsonApiResponse<{
+            const r = await fetch(getPiApiUrl('/api/pi/payments/complete'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(inMemoryBackendSessionToken
+                  ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
+                  : {}),
+              },
+              body: JSON.stringify({ paymentId, txid }),
+            });
+            const ct = (r.headers.get('content-type') || '').toLowerCase();
+            if (!ct.includes('application/json')) {
+              if (!settled) {
+                settled = true;
+                reject(new Error('Payment sent, backend must verify - check Blockexplorer'));
+              }
+              return;
+            }
+            const o = (await r.json().catch(() => ({}))) as {
               completed?: boolean;
-              granted?: boolean;
-            }>(res, 'Server payment completion failed');
-
-            if (!completed.completed) {
-              throw new Error('Payment completion was not confirmed by the server.');
+              error?: string;
+            };
+            if (r.ok && o.completed) {
+              if (!settled) {
+                settled = true;
+                resolve({ paymentId, txid, completed: true });
+              }
+            } else {
+              if (!settled) {
+                settled = true;
+                reject(
+                  new Error(o.error || 'Payment sent, backend must verify - check Blockexplorer'),
+                );
+              }
             }
+          } catch {
             if (!settled) {
               settled = true;
-              resolve({ paymentId, txid, granted: Boolean(completed.granted) });
-            }
-          } catch (err) {
-            if (!settled) {
-              settled = true;
-              reject(err instanceof Error ? err : new Error('Server payment completion failed'));
+              reject(new Error('Payment sent, backend must verify - check Blockexplorer'));
             }
           }
         },
@@ -503,7 +466,7 @@ export async function payMetroRunnerChallenge(): Promise<{
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${inMemoryBackendSessionToken}`,
               },
-              body: JSON.stringify({ paymentId: paymentId || localOrderId }),
+              body: JSON.stringify({ paymentId }),
               keepalive: true,
             }).catch(() => {});
           }
@@ -519,7 +482,7 @@ export async function payMetroRunnerChallenge(): Promise<{
           }
           if (!settled) {
             settled = true;
-            reject(error?.message ? error : new Error('Pi Testnet payment error'));
+            reject(new Error(`Payment error: ${error?.message || String(error)}`));
           }
         },
       },
