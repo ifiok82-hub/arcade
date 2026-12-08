@@ -8,7 +8,6 @@ import {
   handleApprovePayment,
   handleAuthLogin,
   handleAuthLogout,
-  handleAuthMe,
   handleCancelPayment,
   handleCompletePayment,
   handleCreatePayment,
@@ -39,9 +38,9 @@ export function createApiApp(_options?: { includeStaticAndVite?: boolean }) {
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob:",
-      "connect-src 'self' https://arcade-rho-two.vercel.app https://socialchain.app https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com https://fonts.googleapis.com https://fonts.gstatic.com",
-      "frame-src 'self' https://*.minepi.com https://*.pinet.com",
-      "frame-ancestors 'self' https://*.pinet.com https://*.minepi.com https://*.piappengine.com",
+      "connect-src 'self' https://arcade-rho-two.vercel.app https://socialchain.app https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com https://*.minepi.com https://*.pinet.com https://fonts.googleapis.com https://fonts.gstatic.com",
+      "frame-src 'self' https://*.minepi.com https://*.pinet.com https://develop.pi",
+      "frame-ancestors 'self' https://*.pinet.com https://*.minepi.com https://develop.pi",
       "worker-src 'self' blob:",
       "object-src 'none'",
       "base-uri 'self'",
@@ -53,8 +52,9 @@ export function createApiApp(_options?: { includeStaticAndVite?: boolean }) {
   app.all('/api/health', (req, res) => void handleHealth(req, res));
   app.all('/api/leaderboard', (req, res) => void handleLeaderboard(req, res));
   app.all('/api/pi/auth/login', (req, res) => void handleAuthLogin(req, res));
-  app.all('/api/pi/auth/me', (req, res) => void handleAuthMe(req, res));
   app.all('/api/pi/auth/logout', (req, res) => void handleAuthLogout(req, res));
+  app.all('/api/payments/approve', (req, res) => void handleApprovePayment(req, res));
+  app.all('/api/payments/complete', (req, res) => void handleCompletePayment(req, res));
   app.all('/api/pi/payments/create', (req, res) => void handleCreatePayment(req, res));
   app.all('/api/pi/payments/approve', (req, res) => void handleApprovePayment(req, res));
   app.all('/api/pi/payments/complete', (req, res) => void handleCompletePayment(req, res));

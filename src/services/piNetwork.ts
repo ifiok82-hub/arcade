@@ -8,6 +8,13 @@ const APP_STUDIO_LOGIN_URL =
 const PI_AUTH_TIMEOUT_MS = 10_000;
 export const CHALLENGE_PRODUCT_ID = 'metro-runner-3d-challenge';
 
+const VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+const PI_NETWORK_MODE = String(VITE_ENV?.VITE_PI_NETWORK || 'testnet').toLowerCase();
+export const PI_SANDBOX_MODE =
+  PI_NETWORK_MODE === 'mainnet'
+    ? false
+    : String(VITE_ENV?.VITE_PI_SANDBOX ?? 'true').toLowerCase() !== 'false';
+
 export function getPiApiUrl(apiPath: string): string {
   const normalized = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
   if (typeof window !== 'undefined') {
@@ -35,16 +42,21 @@ interface PiSDKPaymentCallbacks {
 interface PiIncompletePayment {
   identifier?: string;
   transaction?: { txid?: string } | null;
+  status?: {
+    developer_approved?: boolean;
+    developer_completed?: boolean;
+    cancelled?: boolean;
+    user_cancelled?: boolean;
+  };
 }
 
 interface PiSDKWindow extends Window {
   __piDone?: boolean;
-  __piInitPromise?: Promise<void>;
   __authBusy?: boolean;
   __pendingPayment?: string | null;
   __pendingPaymentTxid?: string | null;
   Pi?: {
-    init: (config: { version: string }) => Promise<void> | void;
+    init: (config: { version: string; sandbox?: boolean }) => Promise<void> | void;
     authenticate: (
       scopes: string[],
       onIncompletePaymentFound?: (payment: unknown) => void,
@@ -112,32 +124,67 @@ export function isPiSdkLoaded(): boolean {
 }
 
 /**
- * Strictly single-use Pi SDK initialization guarded on window.__piDone.
- * Called ONLY inside tap handlers, never on page load. No sandbox parameter.
+ * Initializes Pi SDK synchronously & strictly ONCE using window.__piDone guard.
+ * Passes { version: "2.0", sandbox: true } on Testnet (false on Mainnet).
+ * Calling synchronously guarantees no await breaks user-gesture popup activation.
  */
-export async function ensurePiInitOnce(): Promise<void> {
-  if (typeof window === 'undefined') throw new Error('Window unavailable');
+export function initPiSdkOnce(): boolean {
+  if (typeof window === 'undefined') return false;
   const win = window as PiSDKWindow;
-  if (win.__piDone) return;
-  if (!win.Pi) {
-    throw new Error('Pi SDK missing - open in Pi Browser');
+  if (win.__piDone) return true;
+  if (!win.Pi) return false;
+  try {
+    void win.Pi.init({ version: '2.0', sandbox: PI_SANDBOX_MODE });
+    win.__piDone = true;
+    console.log('[PiAuth] Pi.init completed once:', { version: '2.0', sandbox: PI_SANDBOX_MODE });
+    return true;
+  } catch (err) {
+    console.error('[PiAuth] Pi.init error:', err);
+    return false;
   }
-  if (!win.__piInitPromise) {
-    win.__piInitPromise = Promise.resolve(win.Pi.init({ version: '2.0' }))
-      .then(() => {
-        win.__piDone = true;
-      })
-      .catch((err) => {
-        win.__piInitPromise = undefined;
-        throw err;
-      });
+}
+
+function clearIncompletePaymentInBackground(payment: PiIncompletePayment): void {
+  const paymentId = payment?.identifier;
+  if (!paymentId) return;
+  if (payment.status?.cancelled || payment.status?.user_cancelled || payment.status?.developer_completed) {
+    return;
   }
-  await win.__piInitPromise;
+
+  const txid = payment.transaction?.txid;
+  const endpoint = txid ? '/api/payments/complete' : '/api/payments/approve';
+  const body = txid ? { paymentId, txid } : { paymentId };
+
+  void fetch(getPiApiUrl(endpoint), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(inMemoryBackendSessionToken
+        ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
+        : {}),
+    },
+    body: JSON.stringify(body),
+  })
+    .then(async (res) => {
+      if (!res.ok) return;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) return;
+      const data = (await res.json().catch(() => ({}))) as {
+        granted?: boolean;
+        product?: string;
+      };
+      if (data.granted && data.product === CHALLENGE_PRODUCT_ID && challengeRecoveredHandler) {
+        challengeRecoveredHandler();
+      }
+    })
+    .catch((err) => {
+      console.warn('[PiAuth] Background incomplete payment handler error:', err);
+    });
 }
 
 /**
  * Strictly SYNC, NON-BLOCKING handler for Pi.authenticate.
- * Never awaits, never fetches, never throws.
+ * Never awaits, never throws, returns immediately while clearing stuck payments in background.
  */
 function onIncompletePaymentFound(p: unknown): void {
   try {
@@ -145,6 +192,9 @@ function onIncompletePaymentFound(p: unknown): void {
     const win = window as PiSDKWindow;
     win.__pendingPayment = payment && payment.identifier ? payment.identifier : null;
     win.__pendingPaymentTxid = payment?.transaction?.txid ?? null;
+    if (payment?.identifier) {
+      clearIncompletePaymentInBackground(payment);
+    }
   } catch {
     // Never throw inside Pi SDK callback
   }
@@ -171,21 +221,17 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
   if (!paymentId) return;
   const win = window as PiSDKWindow;
   try {
-    if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
-      inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
-    }
-    if (!inMemoryBackendSessionToken) return;
-
-    const res = await fetch(getPiApiUrl('/api/pi/resume'), {
+    const endpoint = txid ? '/api/payments/complete' : '/api/payments/approve';
+    const body = txid ? { paymentId, txid } : { paymentId };
+    const res = await fetch(getPiApiUrl(endpoint), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${inMemoryBackendSessionToken}`,
+        ...(inMemoryBackendSessionToken
+          ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
+          : {}),
       },
-      body: JSON.stringify({
-        paymentId,
-        ...(txid ? { txid } : {}),
-      }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) return;
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -207,17 +253,14 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
 function buildDiagnosticsSuffix(): string {
   const { hasWindowPi, userAgent, origin } = detectPiBrowser();
   const shortUa = userAgent.slice(0, 80);
-  return `Pi exists: ${hasWindowPi} | Origin: ${origin} | UA: ${shortUa}`;
+  return `Pi exists: ${hasWindowPi} | Sandbox: ${PI_SANDBOX_MODE} | Origin: ${origin} | UA: ${shortUa}`;
 }
 
 /**
  * Tap-only Pi Sign-In (Popup 1):
- * - Guarded by window.__authBusy.
- * - 10-second timeout resets to Try Pi Sign In Again and points to PiNet URL.
- * - Single Pi.init({ version: "2.0" }) via ensurePiInitOnce().
- * - Sync non-blocking onIncompletePaymentFound().
- * - Verifies accessToken strictly via App Studio backend; keeps sessionToken in memory only.
- * - Resumes incomplete payment ONLY AFTER auth succeeds, non-blocking.
+ * - Calls Pi.authenticate(['username', 'payments'], onIncompletePaymentFound)
+ *   SYNCHRONOUSLY in the button click stack (no await before authenticate!).
+ * - Guarded by window.__authBusy and 10-second timeout.
  */
 export async function signInWithPi(onStatus?: (msg: string) => void): Promise<PiUser> {
   const win = window as PiSDKWindow;
@@ -229,6 +272,7 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
   console.log('[PiAuth] signInWithPi:', {
     ...diag,
     piDone: Boolean(win.__piDone),
+    sandbox: PI_SANDBOX_MODE,
   });
 
   if (!navigator.onLine) {
@@ -241,20 +285,24 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
     );
   }
 
+  // Ensure Pi.init ran once synchronously before calling authenticate
+  if (!win.__piDone) {
+    initPiSdkOnce();
+  }
+
   win.__authBusy = true;
   onStatus?.('Waiting for Pi popup - approve in Pi Browser...');
 
   let timer: number | undefined;
   try {
-    await ensurePiInitOnce();
-
+    // Trigger Pi.authenticate IMMEDIATELY without any prior await
     const authPromise = win.Pi.authenticate(['username', 'payments'], onIncompletePaymentFound);
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = window.setTimeout(() => {
         win.__authBusy = false;
         reject(
           new Error(
-            `Pi did not answer - test via PiNet URL below not typed Vercel URL (${PINET_APP_URL}). ${buildDiagnosticsSuffix()}`,
+            `Pi did not answer - open ${PINET_APP_URL} in Pi Browser. ${buildDiagnosticsSuffix()}`,
           ),
         );
       }, PI_AUTH_TIMEOUT_MS);
@@ -302,10 +350,8 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
       username: appStudioData.user.username.trim().replace(/^@/, ''),
     };
 
-    // Exchange backend session token in background/non-fatal manner for payment completion verification
     inMemoryBackendSessionToken = await exchangeBackendSession(cleanAccessToken);
 
-    // Resume incomplete payment ONLY AFTER auth succeeds, non-blocking
     if (win.__pendingPayment) {
       void resumePayment(win.__pendingPayment, win.__pendingPaymentTxid).catch(() => {});
     }
@@ -323,7 +369,7 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
     console.error('PI AUTH ERROR:', msg, err);
 
     if (
-      msg.includes('Pi did not answer - test via PiNet URL') ||
+      msg.includes('Pi did not answer') ||
       msg.includes('Pi SDK missing - open in Pi Browser') ||
       msg.includes('Offline mode active.')
     ) {
@@ -352,28 +398,29 @@ export async function logoutPiSession(): Promise<void> {
 
 /**
  * Payment Popup 2 — Metro Runner 3D Challenge (0.1 Testnet π):
- * - Requires verified sign-in (sessionToken in memory).
- * - Calls Pi.createPayment DIRECTLY on tap (no pre-flight /create blocking Popup 2).
- * - onReadyForServerApproval calls POST /api/pi/payments/approve safely (never blocks popup).
- * - onReadyForServerCompletion calls POST /api/pi/payments/complete; unlocks ONLY when completed === true.
+ * - Calls Pi.createPayment SYNCHRONOUSLY inside button tap (no prior await!).
+ * - onReadyForServerApproval calls POST /api/payments/approve.
+ * - onReadyForServerCompletion calls POST /api/payments/complete and unlocks ONLY when completed === true.
  */
-export async function payMetroRunnerChallenge(): Promise<{
+export function payMetroRunnerChallenge(): Promise<{
   paymentId: string;
   txid: string;
   completed: boolean;
 }> {
   if (!navigator.onLine) {
-    throw new Error('Internet connection required for 0.1 Testnet π Challenge.');
+    return Promise.reject(new Error('Internet connection required for 0.1 Testnet π Challenge.'));
   }
   const win = window as PiSDKWindow;
   if (!win.Pi) {
-    throw new Error(`Pi SDK missing - open in Pi Browser (${PINET_APP_URL}).`);
+    return Promise.reject(new Error(`Pi SDK missing - open in Pi Browser (${PINET_APP_URL}).`));
   }
   if (!inMemoryAppStudioToken || !inMemoryVerifiedUser || !paymentsScopeGranted) {
-    throw new Error('Sign in first');
+    return Promise.reject(new Error('Sign in first'));
   }
 
-  await ensurePiInitOnce();
+  if (!win.__piDone) {
+    initPiSdkOnce();
+  }
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -394,7 +441,7 @@ export async function payMetroRunnerChallenge(): Promise<{
             if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
               inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
             }
-            const res = await fetch(getPiApiUrl('/api/pi/payments/approve'), {
+            const res = await fetch(getPiApiUrl('/api/payments/approve'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -405,7 +452,8 @@ export async function payMetroRunnerChallenge(): Promise<{
               body: JSON.stringify({ paymentId }),
             });
             if (!res.ok) {
-              console.log('approve backend returned HTTP', res.status);
+              const errBody = await res.json().catch(() => ({}));
+              console.warn('approve backend returned HTTP', res.status, errBody);
             }
           } catch (e) {
             console.log('approve backend missing', e);
@@ -416,7 +464,7 @@ export async function payMetroRunnerChallenge(): Promise<{
             if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
               inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
             }
-            const r = await fetch(getPiApiUrl('/api/pi/payments/complete'), {
+            const r = await fetch(getPiApiUrl('/api/payments/complete'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',

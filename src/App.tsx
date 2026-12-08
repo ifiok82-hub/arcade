@@ -41,6 +41,7 @@ import { appendSecurityAudit } from './services/integrity';
 import {
   detectPiBrowser,
   getVerifiedPiUser,
+  initPiSdkOnce,
   isPiSdkLoaded,
   logoutPiSession,
   payMetroRunnerChallenge,
@@ -101,12 +102,13 @@ export default function App() {
     const detected = detectPiBrowser();
     console.log('[PiAuth] Retry SDK check:', detected);
     if (detected.hasWindowPi) {
+      initPiSdkOnce();
       setPiSdkStatus('ready');
       setPiAuthError(null);
       return;
     }
     setPiSdkStatus('missing');
-    showToast('Open this exact URL in Pi Browser, not Chrome: https://arcade-rho-two.vercel.app');
+    showToast('Pi SDK missing - open https://apppiarcadegamin2281.pinet.com in Pi Browser');
   }, [showToast]);
 
   useEffect(() => {
@@ -134,14 +136,15 @@ export default function App() {
       showToast('Resumed Metro Runner 3D Challenge (0.1 Testnet π)!');
     });
 
-    // ONLY detect window.Pi on load — NEVER call Pi.init() or Pi.authenticate() automatically
+    // Detect window.Pi and call Pi.init({ version: "2.0", sandbox }) ONCE at startup (never Pi.authenticate on load)
     let cancelled = false;
-    const checkSdk = async () => {
+    const checkAndInitSdk = async () => {
       for (let i = 0; i < 15; i++) {
         if (cancelled) return;
         if (isPiSdkLoaded()) {
+          initPiSdkOnce();
           const info = detectPiBrowser();
-          console.log('[PiAuth] SDK detected on load:', info);
+          console.log('[PiAuth] SDK detected & initialized once at startup:', info);
           setPiSdkStatus('ready');
           return;
         }
@@ -153,7 +156,7 @@ export default function App() {
         setPiSdkStatus('missing');
       }
     };
-    void checkSdk();
+    void checkAndInitSdk();
 
     void readFromIDB().then((idbData) => {
       if (idbData && idbData.totalRuns > saveRef.current.totalRuns) {
@@ -236,8 +239,8 @@ export default function App() {
     [syncPendingRuns],
   );
 
-  const handlePiLogin = async () => {
-    if (piAuthStatus === 'signing_in') return;
+  const handlePiLogin = () => {
+    if (piAuthStatus === 'signing_in') return Promise.resolve();
     if (!isPiSdkLoaded()) {
       const diag = detectPiBrowser();
       const msg = `Pi SDK missing - open in Pi Browser (https://apppiarcadegamin2281.pinet.com). Pi exists: ${diag.hasWindowPi} | Origin: ${diag.origin}`;
@@ -245,39 +248,41 @@ export default function App() {
       setPiAuthStatus('error');
       setPiAuthError(msg);
       setPiAuthInfo(null);
-      throw new Error(msg);
+      return Promise.reject(new Error(msg));
     }
 
     setPiAuthStatus('signing_in');
     setPiAuthError(null);
     setPiAuthInfo('Waiting for Pi popup - approve in Pi Browser...');
 
-    try {
-      const user = await signInWithPi((statusMsg) => setPiAuthInfo(statusMsg));
-      setPiSdkStatus('ready');
-      setPiSessionVerified(true);
-      setPiAuthStatus('idle');
-      setPiAuthInfo(null);
-      soundSynth.playUnlock();
-      updateSave((prev) => ({
-        ...prev,
-        piUser: user,
-        securityLogs: appendSecurityAudit(prev.securityLogs, {
-          category: 'auth',
-          status: 'verified',
-          message: `Authenticated @${user.username} via Pi App Studio server verification.`,
-        }),
-      }));
-      showToast(`Connected as @${user.username}`);
-      void syncPendingRuns();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unable to sign in with Pi.';
-      setPiSessionVerified(false);
-      setPiAuthStatus('error');
-      setPiAuthInfo(null);
-      setPiAuthError(message);
-      throw err;
-    }
+    // Invoke signInWithPi synchronously inside click handler (zero await before Pi.authenticate)
+    return signInWithPi((statusMsg) => setPiAuthInfo(statusMsg))
+      .then((user) => {
+        setPiSdkStatus('ready');
+        setPiSessionVerified(true);
+        setPiAuthStatus('idle');
+        setPiAuthInfo(null);
+        soundSynth.playUnlock();
+        updateSave((prev) => ({
+          ...prev,
+          piUser: user,
+          securityLogs: appendSecurityAudit(prev.securityLogs, {
+            category: 'auth',
+            status: 'verified',
+            message: `Authenticated @${user.username} via Pi App Studio server verification.`,
+          }),
+        }));
+        showToast(`Connected as @${user.username}`);
+        void syncPendingRuns();
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : 'Unable to sign in with Pi.';
+        setPiSessionVerified(false);
+        setPiAuthStatus('error');
+        setPiAuthInfo(null);
+        setPiAuthError(message);
+        throw err;
+      });
   };
 
   const handleEnterTournament = async (gameId: GameId) => {

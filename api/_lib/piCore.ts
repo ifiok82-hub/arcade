@@ -53,7 +53,7 @@ const MAX_SCORE_PER_GAME: Record<string, number> = {
 };
 
 export function getPiNetworkApiKey(): string {
-  return (process.env.PI_NETWORK_API_KEY || process.env.PI_API_KEY || '').trim();
+  return (process.env.PI_API_KEY || process.env.PI_NETWORK_API_KEY || '').trim();
 }
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
@@ -345,21 +345,22 @@ export async function fetchPiPaymentById(paymentId: string, apiKey: string): Pro
 
 export function validatePiChallengePayment(
   piPayment: PiPlatformPayment,
-  verifiedUid: string,
+  verifiedUid?: string,
 ): { ok: true } | { ok: false; status: number; error: string } {
   if (piPayment.direction !== 'user_to_app') {
     return { ok: false, status: 400, error: 'Unsupported payment direction (expected user_to_app).' };
   }
-  if (piPayment.network !== PI_ALLOWED_NETWORK) {
+  if (piPayment.network === 'Pi Network') {
     return {
       ok: false,
       status: 400,
-      error: piPayment.network
-        ? `Pi Mainnet is disabled. Only ${PI_ALLOWED_NETWORK} payments are permitted (received ${piPayment.network}).`
-        : `Missing Pi network identifier. Only ${PI_ALLOWED_NETWORK} payments are permitted.`,
+      error: `Pi Mainnet is disabled. Only ${PI_ALLOWED_NETWORK} payments are permitted (received ${piPayment.network}).`,
     };
   }
-  if (!piPayment.user_uid || piPayment.user_uid !== verifiedUid) {
+  if (!piPayment.user_uid) {
+    return { ok: false, status: 400, error: 'Payment record from Pi Platform is missing user_uid.' };
+  }
+  if (verifiedUid && piPayment.user_uid !== verifiedUid) {
     return { ok: false, status: 403, error: 'Payment user_uid does not match authenticated Pioneer.' };
   }
   if (piPayment.status?.cancelled || piPayment.status?.user_cancelled) {
@@ -601,10 +602,6 @@ export async function handleApprovePayment(req: IncomingMessage, res: ServerResp
     }
 
     const verifiedUser = getAuthenticatedPiUser(req);
-    if (!verifiedUser) {
-      sendJson(res, 401, { error: 'Pi authentication is required for payment approval.' });
-      return;
-    }
 
     const body = await readJsonBody(req);
     const piPaymentId = typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
@@ -615,14 +612,14 @@ export async function handleApprovePayment(req: IncomingMessage, res: ServerResp
 
     const apiKey = getPiNetworkApiKey();
     if (!apiKey) {
-      sendJson(res, 503, { error: 'PI_NETWORK_API_KEY is not configured on the server.' });
+      sendJson(res, 503, { error: 'PI_API_KEY is not configured on the server.' });
       return;
     }
 
     const orders = readPayments();
     const existingByPiId = orders.find((o) => o.piPaymentId === piPaymentId);
     if (existingByPiId) {
-      if (existingByPiId.userUid !== verifiedUser.uid) {
+      if (verifiedUser && existingByPiId.userUid !== verifiedUser.uid) {
         sendJson(res, 403, { error: 'Payment belongs to another Pioneer.' });
         return;
       }
@@ -633,17 +630,18 @@ export async function handleApprovePayment(req: IncomingMessage, res: ServerResp
     }
 
     const piPayment = await fetchPiPaymentById(piPaymentId, apiKey);
-    const validation = validatePiChallengePayment(piPayment, verifiedUser.uid);
+    const validation = validatePiChallengePayment(piPayment, verifiedUser?.uid);
     if (validation.ok === false) {
       sendJson(res, validation.status, { error: validation.error });
       return;
     }
 
+    const ownerUid = verifiedUser?.uid || piPayment.user_uid || 'pi-platform-user';
     let targetOrder =
       existingByPiId ||
       orders.find(
         (o) =>
-          o.userUid === verifiedUser.uid &&
+          o.userUid === ownerUid &&
           o.product === CHALLENGE_PRODUCT_ID &&
           !o.piPaymentId &&
           o.status === 'created',
@@ -652,7 +650,7 @@ export async function handleApprovePayment(req: IncomingMessage, res: ServerResp
       targetOrder = {
         paymentId: crypto.randomUUID(),
         piPaymentId,
-        userUid: verifiedUser.uid,
+        userUid: ownerUid,
         product: CHALLENGE_PRODUCT_ID,
         amount: CHALLENGE_OFFER.amount,
         memo: CHALLENGE_OFFER.memo,
@@ -709,10 +707,6 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
     }
 
     const verifiedUser = getAuthenticatedPiUser(req);
-    if (!verifiedUser) {
-      sendJson(res, 401, { error: 'Pi authentication is required for payment completion.' });
-      return;
-    }
 
     const body = await readJsonBody(req);
     const piPaymentId = typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
@@ -724,14 +718,14 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
 
     const apiKey = getPiNetworkApiKey();
     if (!apiKey) {
-      sendJson(res, 503, { error: 'PI_NETWORK_API_KEY is not configured on the server.' });
+      sendJson(res, 503, { error: 'PI_API_KEY is not configured on the server.' });
       return;
     }
 
     const orders = readPayments();
     const existingByPiId = orders.find((o) => o.piPaymentId === piPaymentId);
     if (existingByPiId) {
-      if (existingByPiId.userUid !== verifiedUser.uid) {
+      if (verifiedUser && existingByPiId.userUid !== verifiedUser.uid) {
         sendJson(res, 403, { error: 'Payment belongs to another Pioneer.' });
         return;
       }
@@ -752,7 +746,7 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
     }
 
     const piPayment = await fetchPiPaymentById(piPaymentId, apiKey);
-    const validation = validatePiChallengePayment(piPayment, verifiedUser.uid);
+    const validation = validatePiChallengePayment(piPayment, verifiedUser?.uid);
     if (validation.ok === false) {
       sendJson(res, validation.status, { error: validation.error });
       return;
@@ -769,11 +763,12 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
     }
 
     // Persist paymentId + txid BEFORE granting
+    const ownerUid = verifiedUser?.uid || piPayment.user_uid || 'pi-platform-user';
     let targetOrder =
       existingByPiId ||
       orders.find(
         (o) =>
-          o.userUid === verifiedUser.uid &&
+          o.userUid === ownerUid &&
           o.product === CHALLENGE_PRODUCT_ID &&
           !o.piPaymentId &&
           o.status === 'created',
@@ -782,7 +777,7 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
       targetOrder = {
         paymentId: crypto.randomUUID(),
         piPaymentId,
-        userUid: verifiedUser.uid,
+        userUid: ownerUid,
         product: CHALLENGE_PRODUCT_ID,
         amount: CHALLENGE_OFFER.amount,
         memo: CHALLENGE_OFFER.memo,
