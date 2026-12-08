@@ -135,10 +135,10 @@ export const InGameStoreModal: React.FC<InGameStoreModalProps> = ({
                       )}
                       <button
                         type="button"
-                        disabled={!isOnline || !isPiUser || busyId === item.id}
+                        disabled={!isOnline || busyId === item.id}
                         onClick={() => void handlePi(item)}
                         className={`min-h-[42px] flex-1 rounded-xl border text-xs font-bold ${
-                          isOnline && isPiUser
+                          isOnline
                             ? 'border-purple-400/50 bg-[#4B2E83] text-white hover:bg-purple-700'
                             : 'border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
                         }`}

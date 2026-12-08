@@ -1,12 +1,12 @@
 {
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index?__path=$1"
+      "source": "/api/pi/payments/approve",
+      "destination": "/api/pi/approve"
     },
     {
-      "source": "/api",
-      "destination": "/api/index"
+      "source": "/api/pi/payments/complete",
+      "destination": "/api/pi/complete"
     }
   ]
 }

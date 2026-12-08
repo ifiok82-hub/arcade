@@ -248,7 +248,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                     )}
                     <button
                       type="button"
-                      disabled={!isOnline || !isPiUser || busyId === item.id}
+                      disabled={!isOnline || busyId === item.id}
                       onClick={() =>
                         void handlePiBuy({
                           amount: item.piTestnetPrice,
@@ -259,7 +259,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                         })
                       }
                       className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
-                        isOnline && isPiUser
+                        isOnline
                           ? 'border-purple-400/50 bg-[#4B2E83] text-white hover:bg-purple-700'
                           : 'border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
                       }`}
@@ -397,7 +397,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={!isOnline || !isPiUser || busyId === skin.id}
+                      disabled={!isOnline || busyId === skin.id}
                       onClick={() =>
                         void handlePiBuy({
                           amount: skin.piTestnetPrice,
@@ -408,7 +408,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                         })
                       }
                       className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
-                        isOnline && isPiUser
+                        isOnline
                           ? 'border-purple-400/50 bg-[#4B2E83] text-white hover:bg-purple-700'
                           : 'border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
                       }`}
@@ -476,7 +476,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={!isOnline || !isPiUser || busyId === board.id}
+                      disabled={!isOnline || busyId === board.id}
                       onClick={() =>
                         void handlePiBuy({
                           amount: board.piTestnetPrice,
@@ -487,7 +487,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
                         })
                       }
                       className={`min-h-[44px] rounded-xl border px-3 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
-                        isOnline && isPiUser
+                        isOnline
                           ? 'border-purple-400/50 bg-[#4B2E83] text-white hover:bg-purple-700'
                           : 'border-white/10 bg-white/5 text-slate-500 cursor-not-allowed'
                       }`}

@@ -1,0 +1,13 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { handleCancelPayment, sendJson } from '../_lib/piCore.js';
+
+export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  try {
+    await handleCancelPayment(req, res);
+  } catch (err) {
+    sendJson(res, 500, {
+      success: false,
+      error: err instanceof Error ? err.message : 'Cancel payment handler failure',
+    });
+  }
+}

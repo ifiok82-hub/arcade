@@ -274,12 +274,7 @@ export default function App() {
       return;
     }
     if (!isOnline) {
-      showToast('Reconnect online inside Pi Browser to enter 0.1 π Daily Challenge.');
-      return;
-    }
-    if (!piSessionVerified || save.piUser?.mode !== 'pi') {
-      showToast('Sign in with One-Tap Pi Login on Profile tab first.');
-      setHubTab('profile');
+      showToast('Reconnect online inside Pi Browser to enter 0.1 Testnet π Challenge.');
       return;
     }
     setBusyTournamentGame(gameId);
@@ -287,24 +282,29 @@ export default function App() {
       const meta = GAME_HUB_LIST.find((g) => g.id === gameId);
       await createPiTestnetPayment({
         amount: TOURNAMENT_ENTRY_PI_COST,
-        memo: `Pi Arcade Tournament Pass: ${meta?.title || gameId}`,
+        memo: `Pi Arcade Challenge: ${meta?.title || gameId}`,
         gameId,
         itemId: `tournament_${getTodayTournamentKey()}`,
       });
+      const verified = getVerifiedPiUser();
+      if (verified) {
+        setPiSessionVerified(true);
+      }
       const todayKey = getTodayTournamentKey();
       soundSynth.playUnlock();
       updateSave((prev) => ({
         ...prev,
+        ...(verified ? { piUser: { uid: verified.uid, username: verified.username, mode: 'pi' as const } } : {}),
         enteredTournaments: { ...prev.enteredTournaments, [gameId]: todayKey },
         securityLogs: appendSecurityAudit(prev.securityLogs, {
           category: 'payment',
           status: 'verified',
-          message: `Verified 0.1 π Daily Challenge pass for ${meta?.title.split(':')[0] || gameId}.`,
+          message: `Verified 0.1 Testnet π Challenge pass for ${meta?.title.split(':')[0] || gameId}.`,
         }),
       }));
-      showToast('0.1 π Daily Challenge unlocked! Good luck, Pioneer!');
+      showToast('0.1 Testnet π Challenge unlocked! Good luck, Pioneer!');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Tournament entry cancelled.');
+      showToast(err instanceof Error ? err.message : 'Payment cancelled');
     } finally {
       setBusyTournamentGame(null);
     }
@@ -427,10 +427,18 @@ export default function App() {
       gameId: params.gameId,
       itemId: params.itemId,
     });
+    const verified = getVerifiedPiUser();
+    if (verified) {
+      setPiSessionVerified(true);
+      updateSave((prev) => ({
+        ...prev,
+        piUser: { uid: verified.uid, username: verified.username, mode: 'pi' },
+      }));
+    }
     recordAudit({
       category: 'payment',
       status: 'verified',
-      message: `Completed merchant Pi SDK payment (${params.amount} π) for ${params.memo}.`,
+      message: `Completed merchant Pi Testnet payment (${params.amount} π) for ${params.memo}.`,
     });
     if (params.skinId) {
       soundSynth.playUnlock();
@@ -556,10 +564,18 @@ export default function App() {
                 gameId: 'metro_runner',
                 itemId: 'mid_run_revive',
               });
+              const verified = getVerifiedPiUser();
+              if (verified) {
+                setPiSessionVerified(true);
+                updateSave((prev) => ({
+                  ...prev,
+                  piUser: { uid: verified.uid, username: verified.username, mode: 'pi' },
+                }));
+              }
               recordAudit({
                 category: 'payment',
                 status: 'verified',
-                message: 'Verified 0.1 π mid-run revive transaction.',
+                message: 'Verified 0.1 Testnet π mid-run revive transaction.',
               });
               return true;
             }}

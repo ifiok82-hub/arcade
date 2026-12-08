@@ -2,6 +2,19 @@ import { createGameplayHash, createNonce } from './integrity';
 import type { AuthoritativePiOffer } from '../game/catalog';
 import type { GameId, LeaderboardEntry, PiUser, RunRecord } from '../types/game';
 
+const VERCEL_BACKEND_ORIGIN = 'https://arcade-rho-two.vercel.app';
+
+export function getPiApiUrl(apiPath: string): string {
+  const normalized = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+  if (typeof window !== 'undefined') {
+    const host = window.location.hostname.toLowerCase();
+    if (host.endsWith('.pinet.com') || host === 'pinet.com') {
+      return `${VERCEL_BACKEND_ORIGIN}${normalized}`;
+    }
+  }
+  return normalized;
+}
+
 interface PiSDKPaymentData {
   amount: number;
   memo: string;
@@ -75,9 +88,6 @@ export function isPiSdkLoaded(): boolean {
   return Boolean((window as PiSDKWindow).Pi);
 }
 
-const APP_STUDIO_LOGIN_URL =
-  'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
-
 async function waitForPiObject(timeoutMs = 2500): Promise<PiSDKWindow['Pi'] | null> {
   if (typeof window === 'undefined') return null;
   const win = window as PiSDKWindow;
@@ -92,7 +102,6 @@ async function waitForPiObject(timeoutMs = 2500): Promise<PiSDKWindow['Pi'] | nu
 
 /**
  * Awaits Pi.init({ version: "2.0" }) fully before returning.
- * Sandbox mode is auto-detected by the Pi SDK and never passed explicitly.
  */
 export async function initPiSdk(): Promise<boolean> {
   if (typeof window === 'undefined') return false;
@@ -126,7 +135,7 @@ async function resumeIncompletePayment(payment: PiIncompletePayment): Promise<vo
 
   try {
     if (!payment.status?.developer_approved) {
-      await fetch('/api/pi/approve', {
+      await fetch(getPiApiUrl('/api/pi/approve'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -138,7 +147,7 @@ async function resumeIncompletePayment(payment: PiIncompletePayment): Promise<vo
 
     const txid = payment.transaction?.txid;
     if (txid && !payment.status?.developer_completed) {
-      const completeRes = await fetch('/api/pi/complete', {
+      const completeRes = await fetch(getPiApiUrl('/api/pi/complete'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -157,7 +166,7 @@ async function resumeIncompletePayment(payment: PiIncompletePayment): Promise<vo
       }
     }
   } catch {
-    // Incomplete payment cleanup is best-effort and idempotent on next auth
+    // Best-effort cleanup of incomplete payments on next auth
   }
 }
 
@@ -181,9 +190,9 @@ function handleIncompletePaymentFound(incompletePayment: unknown): void {
 }
 
 /**
- * Authenticates the Pioneer with ['username', 'payments'] for U2A payments & @username display,
- * exchanges ONLY accessToken with the backend (/api/pi/auth/login -> App Studio),
- * keeps sessionToken strictly in memory, and resumes any incomplete payments through the backend.
+ * Popup 1: Authenticates the Pioneer with ['username', 'payments'] via Pi.authenticate,
+ * exchanges ONLY accessToken with our backend (/api/pi/auth/login),
+ * keeps sessionToken strictly in memory, and resumes any incomplete payments.
  */
 export async function authenticateWithPi(): Promise<PiUser> {
   if (!navigator.onLine) {
@@ -202,19 +211,15 @@ export async function authenticateWithPi(): Promise<PiUser> {
     throw new Error('Pi authentication did not return a valid access token.');
   }
 
-  let res = await fetch('/api/pi/auth/login', {
+  const res = await fetch(getPiApiUrl('/api/pi/auth/login'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ accessToken: accessToken.trim() }),
   });
 
   const contentType = res.headers.get('content-type') || '';
-  if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
-    res = await fetch(APP_STUDIO_LOGIN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accessToken: accessToken.trim() }),
-    });
+  if (!contentType.includes('application/json')) {
+    throw new Error(`Pi auth backend (/api/pi/auth/login) returned HTTP ${res.status} (non-JSON).`);
   }
 
   const payload = (await res.json().catch(() => ({}))) as {
@@ -247,7 +252,7 @@ export async function logoutPiSession(): Promise<void> {
   clearPiSessionMemory();
   if (!token || !navigator.onLine) return;
   try {
-    await fetch('/api/pi/auth/logout', {
+    await fetch(getPiApiUrl('/api/pi/auth/logout'), {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -257,8 +262,10 @@ export async function logoutPiSession(): Promise<void> {
 }
 
 /**
- * Strictly merchant-only User-to-App (U2A) Pi Testnet payment via official Pi.createPayment().
- * Amounts, memos, network ('Pi Testnet'), and entitlements are prepared and validated exclusively on the server.
+ * Two-popup Pi Testnet payment flow (U2A):
+ * 1) Popup 1: Pi.authenticate(['username', 'payments'], onIncompletePaymentFound)
+ * 2) Backend prepare: POST /api/pi/payments/prepare -> authoritative amount, memo, metadata
+ * 3) Popup 2: Pi.createPayment({ amount, memo, metadata }, { onReadyForServerApproval, onReadyForServerCompletion, onCancel, onError })
  */
 export async function createPiTestnetPayment(params: {
   amount: number;
@@ -274,41 +281,38 @@ export async function createPiTestnetPayment(params: {
     throw new Error('Official Pi payments require Pi Browser. Earn local Training Coins offline anytime.');
   }
 
+  // Popup 1: Always run Pi.authenticate(['username', 'payments']) first on every Challenge/Store purchase
+  await authenticateWithPi();
   if (!inMemorySessionToken || !paymentsScopeGranted) {
-    await authenticateWithPi();
+    throw new Error('Pi authentication is required before making a Testnet payment.');
   }
 
-  const requestPrepare = async () =>
-    fetch('/api/pi/payments/prepare', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${inMemorySessionToken}`,
-      },
-      body: JSON.stringify({
-        gameId: params.gameId,
-        itemId: params.itemId,
-        network: 'Pi Testnet',
-      }),
-    });
-
-  // Request server-authoritative order amount, memo & Testnet metadata
-  let prepRes = await requestPrepare();
-  if (prepRes.status === 401) {
-    await authenticateWithPi();
-    prepRes = await requestPrepare();
-  }
+  // Server prepare: authoritative amount, memo & Testnet metadata
+  const prepRes = await fetch(getPiApiUrl('/api/pi/payments/prepare'), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${inMemorySessionToken}`,
+    },
+    body: JSON.stringify({
+      gameId: params.gameId,
+      itemId: params.itemId,
+      network: 'Pi Testnet',
+    }),
+  });
 
   const prepContentType = prepRes.headers.get('content-type') || '';
   if (!prepContentType.includes('application/json')) {
     throw new Error(
-      `Pi Testnet payment backend (/api/pi/payments/prepare) returned HTTP ${prepRes.status} (non-JSON). Redeploy with /api routes active.`,
+      `Pi Testnet payment backend (/api/pi/payments/prepare) returned HTTP ${prepRes.status} (non-JSON).`,
     );
   }
 
   const prepPayload = (await prepRes.json().catch(() => ({}))) as {
+    success?: boolean;
     error?: string;
     orderId?: string;
+    paymentId?: string;
     network?: string;
     amount?: number;
     memo?: string;
@@ -319,12 +323,22 @@ export async function createPiTestnetPayment(params: {
     throw new Error('Pi Mainnet is disabled. Only Pi Testnet payments are permitted.');
   }
 
-  if (!prepRes.ok || typeof prepPayload.amount !== 'number' || !prepPayload.memo || !prepPayload.metadata) {
-    throw new Error(prepPayload.error || `Unable to prepare Pi Testnet payment order (HTTP ${prepRes.status}).`);
+  if (
+    !prepRes.ok ||
+    prepPayload.success === false ||
+    typeof prepPayload.amount !== 'number' ||
+    !prepPayload.memo ||
+    !prepPayload.metadata
+  ) {
+    throw new Error(
+      prepPayload.error || `Unable to prepare Pi Testnet payment order (HTTP ${prepRes.status}).`,
+    );
   }
 
   const win = window as PiSDKWindow;
+  const preparedOrderId = prepPayload.orderId || prepPayload.paymentId;
 
+  // Popup 2: Official Pi.createPayment()
   return new Promise((resolve, reject) => {
     let settled = false;
     win.Pi!.createPayment(
@@ -336,7 +350,7 @@ export async function createPiTestnetPayment(params: {
       {
         onReadyForServerApproval: async (paymentId: string) => {
           try {
-            const res = await fetch('/api/pi/approve', {
+            const res = await fetch(getPiApiUrl('/api/pi/approve'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -344,9 +358,13 @@ export async function createPiTestnetPayment(params: {
               },
               body: JSON.stringify({ paymentId }),
             });
+            const ct = res.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) {
+              throw new Error(`Approval backend returned HTTP ${res.status} (non-JSON).`);
+            }
+            const body = (await res.json().catch(() => ({}))) as { error?: string };
             if (!res.ok) {
-              const errBody = await res.json().catch(() => ({}));
-              throw new Error(errBody.error || 'Server payment approval failed');
+              throw new Error(body.error || 'Server payment approval failed');
             }
           } catch (err) {
             if (!settled) {
@@ -357,7 +375,7 @@ export async function createPiTestnetPayment(params: {
         },
         onReadyForServerCompletion: async (paymentId: string, txid: string) => {
           try {
-            const res = await fetch('/api/pi/complete', {
+            const res = await fetch(getPiApiUrl('/api/pi/complete'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -365,6 +383,10 @@ export async function createPiTestnetPayment(params: {
               },
               body: JSON.stringify({ paymentId, txid }),
             });
+            const ct = res.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) {
+              throw new Error(`Completion backend returned HTTP ${res.status} (non-JSON).`);
+            }
             const body = (await res.json().catch(() => ({}))) as {
               error?: string;
               entitlement?: AuthoritativePiOffer;
@@ -383,10 +405,21 @@ export async function createPiTestnetPayment(params: {
             }
           }
         },
-        onCancel: () => {
+        onCancel: (paymentId: string) => {
+          if (inMemorySessionToken) {
+            void fetch(getPiApiUrl('/api/pi/cancel'), {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${inMemorySessionToken}`,
+              },
+              body: JSON.stringify({ paymentId, orderId: preparedOrderId }),
+              keepalive: true,
+            }).catch(() => {});
+          }
           if (!settled) {
             settled = true;
-            reject(new Error('Pi Testnet payment cancelled'));
+            reject(new Error('Payment cancelled'));
           }
         },
         onError: async (error: Error, payment?: unknown) => {
@@ -431,7 +464,7 @@ export async function syncRunsToServer(
       });
 
     try {
-      const res = await fetch('/api/leaderboard', {
+      const res = await fetch(getPiApiUrl('/api/leaderboard'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -467,7 +500,7 @@ export async function fetchGlobalLeaderboard(
   if (gameId) params.set('gameId', gameId);
   if (tournamentOnly) params.set('tournamentOnly', '1');
   const qs = params.toString() ? `?${params.toString()}` : '';
-  const res = await fetch(`/api/leaderboard${qs}`);
+  const res = await fetch(getPiApiUrl(`/api/leaderboard${qs}`));
   if (!res.ok) {
     throw new Error('Failed to load Pi Pioneers leaderboard');
   }
