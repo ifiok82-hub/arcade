@@ -116,7 +116,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
 
       {/* 0.1 Pi Tournament Toggle */}
       <div className="flex items-center justify-between border-b border-white/10 bg-[#140B29] px-4 py-2">
-        <span className="text-xs text-slate-300">Filter by 0.1 π Daily Challenge</span>
+        <span className="text-xs text-slate-300">Filter by 0.1 Testnet π Challenge</span>
         <button
           type="button"
           onClick={() => setTournamentOnly((v) => !v)}
@@ -126,7 +126,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
               : 'border-white/15 bg-[#1B1038] text-slate-300 hover:text-white'
           }`}
         >
-          {tournamentOnly ? '0.1 π Tournament Only' : 'All Verified Runs'}
+          {tournamentOnly ? '0.1 Testnet π Only' : 'All Verified Runs'}
         </button>
       </div>
 
@@ -225,7 +225,7 @@ export const LeaderboardModal: React.FC<LeaderboardModalProps> = ({
             {!loading && isOnline && !error && globalEntries.length === 0 && (
               <div className="py-10 text-center text-sm text-slate-400">
                 {tournamentOnly
-                  ? 'No 0.1 π Daily Challenge entries recorded yet for this game.'
+                  ? 'No 0.1 Testnet π Daily Challenge entries recorded yet for this game.'
                   : 'No synced scores yet for this game. Play online to claim #1!'}
               </div>
             )}

@@ -389,7 +389,16 @@ export async function createPiTestnetPayment(params: {
             reject(new Error('Pi Testnet payment cancelled'));
           }
         },
-        onError: (error: Error) => {
+        onError: async (error: Error, payment?: unknown) => {
+          const incomplete = payment as PiIncompletePayment | undefined;
+          if (incomplete?.identifier && inMemorySessionToken) {
+            await resumeIncompletePayment(incomplete);
+            if (!settled) {
+              settled = true;
+              reject(new Error('Resolved an incomplete Pi Testnet payment. Please tap Pay again.'));
+            }
+            return;
+          }
           if (!settled) {
             settled = true;
             reject(error?.message ? error : new Error('Pi Testnet payment error'));

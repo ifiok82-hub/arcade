@@ -89,7 +89,7 @@ export default function App() {
     setToast(msg);
     window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 3000);
+    }, 4500);
   }, []);
 
   useEffect(() => {
@@ -662,7 +662,7 @@ export default function App() {
         )}
 
         {toast && (
-          <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-cyan-400/40 bg-[#140B29] px-4 py-2 text-xs font-semibold text-cyan-200 shadow-xl whitespace-nowrap">
+          <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 w-max max-w-[92vw] -translate-x-1/2 rounded-xl border border-cyan-400/40 bg-[#140B29] px-4 py-2 text-center text-xs font-semibold leading-snug text-cyan-200 shadow-xl break-words">
             {toast}
           </div>
         )}
@@ -1100,7 +1100,7 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-cyan-400/40 bg-[#140B29] px-4 py-2 text-xs font-semibold text-cyan-200 shadow-xl whitespace-nowrap">
+        <div className="pointer-events-none fixed bottom-20 left-1/2 z-50 w-max max-w-[92vw] -translate-x-1/2 rounded-xl border border-cyan-400/40 bg-[#140B29] px-4 py-2 text-center text-xs font-semibold leading-snug text-cyan-200 shadow-xl break-words">
           {toast}
         </div>
       )}

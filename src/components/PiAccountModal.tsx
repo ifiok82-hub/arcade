@@ -179,8 +179,8 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
 
       <p className="mt-4 text-xs leading-relaxed text-slate-400">
         {sdkAvailable
-          ? 'Pi SDK detected. Use Pi Browser for @username login and official Pi SDK merchant transactions.'
-          : 'Playing outside Pi Browser? Earn non-transferable Training Coins offline or open inside Pi Browser (pinet.com) for Pi SDK login & 0.1 π tournaments.'}
+          ? 'Pi SDK detected. Use Pi Browser for @username login and official Pi Testnet merchant transactions (Mainnet disabled).'
+          : 'Playing outside Pi Browser? Earn non-transferable Training Coins offline or open inside Pi Browser (pinet.com) for Pi SDK login & 0.1 Testnet π tournaments.'}
       </p>
     </div>
   );
