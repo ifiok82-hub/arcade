@@ -52,19 +52,37 @@ export function isPiSdkLoaded(): boolean {
   return Boolean((window as PiSDKWindow).Pi);
 }
 
+const APP_STUDIO_LOGIN_URL =
+  'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
+
+async function waitForPiObject(timeoutMs = 2500): Promise<PiSDKWindow['Pi'] | null> {
+  if (typeof window === 'undefined') return null;
+  const win = window as PiSDKWindow;
+  if (win.Pi) return win.Pi;
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 100));
+    if (win.Pi) return win.Pi;
+  }
+  return null;
+}
+
 /**
  * Awaits Pi.init({ version: "2.0" }) fully before returning.
  * Sandbox mode is auto-detected by the Pi SDK and never passed explicitly.
  */
 export async function initPiSdk(): Promise<boolean> {
   if (typeof window === 'undefined') return false;
-  const win = window as PiSDKWindow;
-  if (!win.Pi) return false;
   if (piInitialized) return true;
   if (!piInitPromise) {
     piInitPromise = (async () => {
       try {
-        await win.Pi!.init({ version: '2.0' });
+        const pi = await waitForPiObject();
+        if (!pi) {
+          piInitPromise = null;
+          return false;
+        }
+        await pi.init({ version: '2.0' });
         piInitialized = true;
         return true;
       } catch {
@@ -95,11 +113,12 @@ async function handleIncompletePaymentFound(incompletePayment: unknown): Promise
 }
 
 /**
- * STEP 1 & STEP 2 (Server-exchanged):
+ * STEP 1 & STEP 2:
  * 1. Awaits Pi.init({ version: "2.0" })
  * 2. Calls Pi.authenticate(["username"], onIncompletePaymentFound)
  * 3. Extracts ONLY accessToken (ignoring browser uid/username) and exchanges it via POST /api/pi/auth/login
- * 4. Keeps the server-issued sessionToken in JS memory and returns the server-verified user identity.
+ *    (with a static-host fallback ONLY when /api/pi/auth/login is unavailable, guaranteeing 1 exchange per login)
+ * 4. Keeps the sessionToken in JS memory and returns the verified user identity.
  */
 export async function authenticateWithPi(): Promise<PiUser> {
   if (!navigator.onLine) {
@@ -117,11 +136,21 @@ export async function authenticateWithPi(): Promise<PiUser> {
   }
 
   // Exchange accessToken server-side with App Studio (never send browser uid/username)
-  const res = await fetch('/api/pi/auth/login', {
+  let res = await fetch('/api/pi/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ accessToken: accessToken.trim() }),
   });
+
+  const contentType = res.headers.get('content-type') || '';
+  if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+    // Deployed as static frontend without Express backend: exchange directly once from browser
+    res = await fetch(APP_STUDIO_LOGIN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: accessToken.trim() }),
+    });
+  }
 
   const payload = (await res.json().catch(() => ({}))) as {
     error?: string;

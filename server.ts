@@ -180,8 +180,9 @@ export function createApiApp(options?: { includeStaticAndVite?: boolean }) {
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob:",
-      "connect-src 'self' https://socialchain.app https://fonts.googleapis.com https://fonts.gstatic.com",
-      "frame-ancestors 'self' https://*.pinet.com https://*.minepi.com",
+      "connect-src 'self' https://socialchain.app https://*.minepi.com https://fonts.googleapis.com https://fonts.gstatic.com",
+      "frame-src 'self' https://*.minepi.com https://*.pinet.com",
+      "frame-ancestors 'self' https://*.pinet.com https://*.minepi.com https://*.piappengine.com",
       "worker-src 'self' blob:",
       "object-src 'none'",
       "base-uri 'self'",
@@ -490,7 +491,7 @@ async function startServer() {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (req, res) => {
-      if (req.path === '/pi-app-validation.txt') {
+      if (req.path === '/pi-app-validation.txt' || req.path === '/validation-key.txt') {
         res.status(404).end();
         return;
       }

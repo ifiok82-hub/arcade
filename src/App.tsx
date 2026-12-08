@@ -79,6 +79,8 @@ export default function App() {
   const [inGameStoreFor, setInGameStoreFor] = useState<GameId | null>(null);
   const [busyTournamentGame, setBusyTournamentGame] = useState<GameId | null>(null);
   const [piSessionVerified, setPiSessionVerified] = useState<boolean>(() => Boolean(getVerifiedPiUser()));
+  const [piAuthPending, setPiAuthPending] = useState<boolean>(false);
+  const autoAuthStartedRef = useRef<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -92,18 +94,36 @@ export default function App() {
     soundSynth.setMuted(saveRef.current.muted);
     soundSynth.setHapticsEnabled(saveRef.current.hapticsEnabled);
     void initPiSdk().then((sdkReady) => {
-      if (sdkReady && saveRef.current.piUser?.mode === 'pi' && navigator.onLine) {
+      if (
+        sdkReady &&
+        navigator.onLine &&
+        !autoAuthStartedRef.current &&
+        saveRef.current.piUser?.mode !== 'guest'
+      ) {
+        autoAuthStartedRef.current = true;
+        setPiAuthPending(true);
         void authenticateWithPi()
           .then((verifiedUser) => {
             setPiSessionVerified(true);
             setSave((prev) => {
-              const next: PlayerSaveData = { ...prev, piUser: verifiedUser };
+              const next: PlayerSaveData = {
+                ...prev,
+                piUser: verifiedUser,
+                securityLogs: appendSecurityAudit(prev.securityLogs, {
+                  category: 'auth',
+                  status: 'verified',
+                  message: `Authenticated @${verifiedUser.username} via Pi App Studio verification.`,
+                }),
+              };
               persistSaveData(next);
               return next;
             });
           })
           .catch(() => {
             setPiSessionVerified(false);
+          })
+          .finally(() => {
+            setPiAuthPending(false);
           });
       }
     });
@@ -372,20 +392,25 @@ export default function App() {
   };
 
   const handlePiLogin = async () => {
-    const user = await authenticateWithPi();
-    setPiSessionVerified(true);
-    soundSynth.playUnlock();
-    updateSave((prev) => ({
-      ...prev,
-      piUser: user,
-      securityLogs: appendSecurityAudit(prev.securityLogs, {
-        category: 'auth',
-        status: 'verified',
-        message: `Authenticated @${user.username} via Pi App Studio server verification.`,
-      }),
-    }));
-    showToast(`Connected as @${user.username}`);
-    void syncPendingRuns();
+    setPiAuthPending(true);
+    try {
+      const user = await authenticateWithPi();
+      setPiSessionVerified(true);
+      soundSynth.playUnlock();
+      updateSave((prev) => ({
+        ...prev,
+        piUser: user,
+        securityLogs: appendSecurityAudit(prev.securityLogs, {
+          category: 'auth',
+          status: 'verified',
+          message: `Authenticated @${user.username} via Pi App Studio server verification.`,
+        }),
+      }));
+      showToast(`Connected as @${user.username}`);
+      void syncPendingRuns();
+    } finally {
+      setPiAuthPending(false);
+    }
   };
 
   const handleGuestMode = () => {
@@ -633,11 +658,35 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setHubTab('profile')}
-              className="min-h-[40px] flex items-center gap-1.5 rounded-xl border border-purple-400/30 bg-[#1F1240] px-2.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap"
+              disabled={piAuthPending}
+              onClick={() => {
+                if (!isVerifiedPiUser && isOnline && isPiSdkLoaded()) {
+                  void handlePiLogin().catch((err) => {
+                    showToast(err instanceof Error ? err.message : 'Unable to connect Pi Account');
+                    setHubTab('profile');
+                  });
+                } else {
+                  setHubTab('profile');
+                }
+              }}
+              className={`min-h-[40px] flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+                isVerifiedPiUser
+                  ? 'border-purple-400/30 bg-[#1F1240] text-white'
+                  : 'border-amber-400/50 bg-amber-400 text-slate-950 hover:bg-amber-300'
+              }`}
             >
-              <User className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="max-w-[76px] truncate">{displayName}</span>
+              <User
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isVerifiedPiUser ? 'text-amber-400' : 'text-slate-950'
+                }`}
+              />
+              <span className="max-w-[92px] truncate">
+                {piAuthPending
+                  ? 'Signing in...'
+                  : isVerifiedPiUser
+                    ? displayName
+                    : 'Sign in π'}
+              </span>
             </button>
 
             <button
@@ -657,6 +706,27 @@ export default function App() {
         {hubTab === 'games' && (
           <div className="h-full overflow-y-auto px-4 py-4 pb-24">
             <div className="mx-auto max-w-6xl space-y-5">
+              {!isVerifiedPiUser && isOnline && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-amber-400/40 bg-[#1B1038] px-4 py-3">
+                  <div className="text-xs text-slate-200">
+                    <span className="font-semibold text-amber-300">Pi Pioneer Auth: </span>
+                    Sign in with your Pi account to unlock 0.1 π tournaments, global rankings &amp; verified sync.
+                  </div>
+                  <button
+                    type="button"
+                    disabled={piAuthPending}
+                    onClick={() => {
+                      void handlePiLogin().catch((err) => {
+                        showToast(err instanceof Error ? err.message : 'Unable to sign in with Pi.');
+                      });
+                    }}
+                    className="min-h-[40px] shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {piAuthPending ? 'Connecting Pi...' : 'Sign in with Pi'}
+                  </button>
+                </div>
+              )}
+
               {/* Featured Selected 3D Game Hero Showcase */}
               <section className="relative overflow-hidden rounded-3xl border border-purple-400/25 bg-gradient-to-br from-[#27144E] via-[#170C33] to-[#0D061A] p-5 sm:p-7 shadow-2xl">
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
