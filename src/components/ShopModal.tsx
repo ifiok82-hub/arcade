@@ -47,7 +47,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({
   save,
   initialGameId = 'metro_runner',
   isOnline,
-  isPiUser,
+  isPiUser: _isPiUser,
   isEmbedded = false,
   onClose,
   onUpgradePowerUp,

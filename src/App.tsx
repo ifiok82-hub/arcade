@@ -4,6 +4,7 @@ import {
   Flame,
   Gamepad2,
   Play,
+  RefreshCw,
   ShieldCheck,
   ShoppingBag,
   Swords,
@@ -32,21 +33,18 @@ import {
   GAME_HUB_LIST,
   HOVERBOARDS,
   REVIVE_SHIELD_COIN_COST,
-  REVIVE_SHIELD_PI_COST,
   SKINS,
-  TOURNAMENT_ENTRY_PI_COST,
   getUpgradeNextCost,
 } from './game/catalog';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { appendSecurityAudit } from './services/integrity';
 import {
-  authenticateWithPi,
-  createPiTestnetPayment,
   getVerifiedPiUser,
   initPiSdk,
-  isPiSdkLoaded,
   logoutPiSession,
-  setOnEntitlementRecovered,
+  payMetroRunnerChallenge,
+  setOnChallengeRecovered,
+  signInWithPi,
   syncRunsToServer,
 } from './services/piNetwork';
 import {
@@ -68,6 +66,7 @@ import type {
 } from './types/game';
 
 type HubTab = 'games' | 'leaderboard' | 'shop' | 'security' | 'profile';
+type PiAuthStatus = 'idle' | 'signing_in' | 'error';
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -80,9 +79,12 @@ export default function App() {
   const [activeGame, setActiveGame] = useState<GameId | null>(null);
   const [inGameStoreFor, setInGameStoreFor] = useState<GameId | null>(null);
   const [busyTournamentGame, setBusyTournamentGame] = useState<GameId | null>(null);
+
+  // Pi SDK & Auth states: strictly verified in memory, tap-only sign in, zero mount auto-login
+  const [piSdkStatus, setPiSdkStatus] = useState<'checking' | 'ready' | 'missing'>('checking');
   const [piSessionVerified, setPiSessionVerified] = useState<boolean>(() => Boolean(getVerifiedPiUser()));
-  const [piAuthPending, setPiAuthPending] = useState<boolean>(false);
-  const autoAuthStartedRef = useRef<boolean>(false);
+  const [piAuthStatus, setPiAuthStatus] = useState<PiAuthStatus>('idle');
+  const [piAuthError, setPiAuthError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -92,111 +94,53 @@ export default function App() {
     }, 4500);
   }, []);
 
+  const handleRetryPiSdk = useCallback(async () => {
+    setPiSdkStatus('checking');
+    const ready = await initPiSdk(true);
+    setPiSdkStatus(ready ? 'ready' : 'missing');
+    if (!ready) {
+      showToast('Pi SDK not loaded. Open in Pi Browser');
+    }
+  }, [showToast]);
+
   useEffect(() => {
     soundSynth.setMuted(saveRef.current.muted);
     soundSynth.setHapticsEnabled(saveRef.current.hapticsEnabled);
-    setOnEntitlementRecovered((entitlement) => {
+
+    setOnChallengeRecovered(() => {
+      const todayKey = getTodayTournamentKey();
       setSave((prev) => {
-        let next: PlayerSaveData = { ...prev };
-        if (entitlement.entitlementType === 'skin') {
-          const skinId = entitlement.itemId as SkinId;
-          next.unlockedSkins = prev.unlockedSkins.includes(skinId)
-            ? prev.unlockedSkins
-            : [...prev.unlockedSkins, skinId];
-          next.equippedSkin = skinId;
-        } else if (entitlement.entitlementType === 'hoverboard') {
-          const boardId = entitlement.itemId as HoverboardId;
-          next.unlockedHoverboards = prev.unlockedHoverboards.includes(boardId)
-            ? prev.unlockedHoverboards
-            : [...prev.unlockedHoverboards, boardId];
-          next.equippedHoverboard = boardId;
-        } else if (entitlement.entitlementType === 'tournament') {
-          const match = entitlement.itemId.match(/^tournament_(\d{4}-\d{2}-\d{2})$/);
-          if (match) {
-            next.enteredTournaments = {
-              ...prev.enteredTournaments,
-              [entitlement.gameId]: match[1],
-            };
-          }
-        } else if (entitlement.entitlementType === 'revive') {
-          next.consumables = {
-            ...prev.consumables,
-            runnerRevives: prev.consumables.runnerRevives + 1,
-          };
-        } else if (entitlement.entitlementType === 'arcade_item') {
-          const shopItem = ARCADE_SHOP_ITEMS.find((it) => it.id === entitlement.itemId);
-          if (shopItem?.isConsumable && shopItem.consumableKey) {
-            next.consumables = {
-              ...prev.consumables,
-              [shopItem.consumableKey]:
-                prev.consumables[shopItem.consumableKey] + (shopItem.consumableAmount || 1),
-            };
-          } else if (shopItem) {
-            const curr = prev.unlockedItems[shopItem.gameId] || [];
-            next.unlockedItems = {
-              ...prev.unlockedItems,
-              [shopItem.gameId]: curr.includes(shopItem.id) ? curr : [...curr, shopItem.id],
-            };
-            next.equippedItems = {
-              ...prev.equippedItems,
-              [shopItem.gameId]: {
-                ...(prev.equippedItems[shopItem.gameId] || {}),
-                [shopItem.category]: shopItem.id,
-              },
-            };
-          }
-        }
-        next.securityLogs = appendSecurityAudit(prev.securityLogs, {
-          category: 'payment',
-          status: 'verified',
-          message: `Recovered & fulfilled Pi U2A payment for ${entitlement.memo}.`,
-        });
+        const next: PlayerSaveData = {
+          ...prev,
+          enteredTournaments: {
+            ...prev.enteredTournaments,
+            metro_runner: todayKey,
+          },
+          securityLogs: appendSecurityAudit(prev.securityLogs, {
+            category: 'payment',
+            status: 'verified',
+            message: 'Resumed & completed open Metro Runner 3D Challenge (0.1 Testnet π).',
+          }),
+        };
         persistSaveData(next);
         return next;
       });
-      showToast(`Resumed Pi payment: ${entitlement.memo}`);
+      showToast('Resumed Metro Runner 3D Challenge (0.1 Testnet π)!');
     });
+
+    // ONLY run Pi.init({ version: "2.0" }) on load — NEVER call Pi.authenticate automatically
     void initPiSdk().then((sdkReady) => {
-      if (
-        sdkReady &&
-        navigator.onLine &&
-        !autoAuthStartedRef.current &&
-        saveRef.current.piUser?.mode !== 'guest'
-      ) {
-        autoAuthStartedRef.current = true;
-        setPiAuthPending(true);
-        void authenticateWithPi()
-          .then((verifiedUser) => {
-            setPiSessionVerified(true);
-            setSave((prev) => {
-              const next: PlayerSaveData = {
-                ...prev,
-                piUser: verifiedUser,
-                securityLogs: appendSecurityAudit(prev.securityLogs, {
-                  category: 'auth',
-                  status: 'verified',
-                  message: `Authenticated @${verifiedUser.username} via Pi App Studio verification.`,
-                }),
-              };
-              persistSaveData(next);
-              return next;
-            });
-          })
-          .catch(() => {
-            setPiSessionVerified(false);
-          })
-          .finally(() => {
-            setPiAuthPending(false);
-          });
-      }
+      setPiSdkStatus(sdkReady ? 'ready' : 'missing');
     });
+
     void readFromIDB().then((idbData) => {
       if (idbData && idbData.totalRuns > saveRef.current.totalRuns) {
         setSave(idbData);
         persistSaveData(idbData);
       }
     });
-    return () => setOnEntitlementRecovered(null);
+
+    return () => setOnChallengeRecovered(null);
   }, [showToast]);
 
   const updateSave = useCallback((updater: (prev: PlayerSaveData) => PlayerSaveData) => {
@@ -267,42 +211,76 @@ export default function App() {
     [syncPendingRuns],
   );
 
+  const handlePiLogin = async () => {
+    if (piAuthStatus === 'signing_in') return;
+    setPiAuthStatus('signing_in');
+    setPiAuthError(null);
+    try {
+      const user = await signInWithPi();
+      setPiSdkStatus('ready');
+      setPiSessionVerified(true);
+      setPiAuthStatus('idle');
+      soundSynth.playUnlock();
+      updateSave((prev) => ({
+        ...prev,
+        piUser: user,
+        securityLogs: appendSecurityAudit(prev.securityLogs, {
+          category: 'auth',
+          status: 'verified',
+          message: `Authenticated @${user.username} via Pi App Studio server verification.`,
+        }),
+      }));
+      showToast(`Connected as @${user.username}`);
+      void syncPendingRuns();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to sign in with Pi.';
+      setPiSessionVerified(false);
+      setPiAuthStatus('error');
+      setPiAuthError(message);
+      throw err;
+    }
+  };
+
   const handleEnterTournament = async (gameId: GameId) => {
     if (hasActiveTournamentPass(save, gameId)) {
       soundSynth.playClick();
       setActiveGame(gameId);
       return;
     }
-    if (!isOnline) {
-      showToast('Reconnect online inside Pi Browser to enter 0.1 Testnet π Challenge.');
+    if (gameId !== 'metro_runner') {
+      showToast('0.1 Testnet π Challenge is active exclusively for Metro Runner 3D.');
       return;
     }
+    if (!isOnline) {
+      showToast('Reconnect online inside Pi Browser to enter Metro Runner 3D Challenge.');
+      return;
+    }
+    if (piSdkStatus === 'missing') {
+      showToast('Pi SDK not loaded. Open in Pi Browser');
+      return;
+    }
+    const verified = getVerifiedPiUser();
+    if (!piSessionVerified || !verified) {
+      showToast('Tap "Sign in with Pi" first, then tap 0.1 Testnet π Challenge.');
+      return;
+    }
+
     setBusyTournamentGame(gameId);
     try {
-      const meta = GAME_HUB_LIST.find((g) => g.id === gameId);
-      await createPiTestnetPayment({
-        amount: TOURNAMENT_ENTRY_PI_COST,
-        memo: `Pi Arcade Challenge: ${meta?.title || gameId}`,
-        gameId,
-        itemId: `tournament_${getTodayTournamentKey()}`,
-      });
-      const verified = getVerifiedPiUser();
-      if (verified) {
-        setPiSessionVerified(true);
-      }
+      await payMetroRunnerChallenge();
       const todayKey = getTodayTournamentKey();
       soundSynth.playUnlock();
       updateSave((prev) => ({
         ...prev,
-        ...(verified ? { piUser: { uid: verified.uid, username: verified.username, mode: 'pi' as const } } : {}),
-        enteredTournaments: { ...prev.enteredTournaments, [gameId]: todayKey },
+        piUser: { uid: verified.uid, username: verified.username, mode: 'pi' },
+        enteredTournaments: { ...prev.enteredTournaments, metro_runner: todayKey },
         securityLogs: appendSecurityAudit(prev.securityLogs, {
           category: 'payment',
           status: 'verified',
-          message: `Verified 0.1 Testnet π Challenge pass for ${meta?.title.split(':')[0] || gameId}.`,
+          message: 'Completed verified 0.1 Testnet π payment for Metro Runner 3D Challenge.',
         }),
       }));
-      showToast('0.1 Testnet π Challenge unlocked! Good luck, Pioneer!');
+      showToast('Metro Runner 3D Challenge unlocked! (0.1 Testnet π)');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Payment cancelled');
     } finally {
@@ -412,7 +390,7 @@ export default function App() {
     }));
   };
 
-  const handlePurchaseWithPi = async (params: {
+  const handlePurchaseWithPi = async (_params: {
     amount: number;
     memo: string;
     gameId: GameId;
@@ -421,73 +399,16 @@ export default function App() {
     boardId?: HoverboardId;
     arcadeItem?: ArcadeShopItem;
   }) => {
-    await createPiTestnetPayment({
-      amount: params.amount,
-      memo: params.memo,
-      gameId: params.gameId,
-      itemId: params.itemId,
-    });
-    const verified = getVerifiedPiUser();
-    if (verified) {
-      setPiSessionVerified(true);
-      updateSave((prev) => ({
-        ...prev,
-        piUser: { uid: verified.uid, username: verified.username, mode: 'pi' },
-      }));
-    }
-    recordAudit({
-      category: 'payment',
-      status: 'verified',
-      message: `Completed merchant Pi Testnet payment (${params.amount} π) for ${params.memo}.`,
-    });
-    if (params.skinId) {
-      soundSynth.playUnlock();
-      const sId = params.skinId;
-      updateSave((prev) => ({
-        ...prev,
-        unlockedSkins: prev.unlockedSkins.includes(sId) ? prev.unlockedSkins : [...prev.unlockedSkins, sId],
-        equippedSkin: sId,
-      }));
-    } else if (params.boardId) {
-      soundSynth.playUnlock();
-      const bId = params.boardId;
-      updateSave((prev) => ({
-        ...prev,
-        unlockedHoverboards: prev.unlockedHoverboards.includes(bId)
-          ? prev.unlockedHoverboards
-          : [...prev.unlockedHoverboards, bId],
-        equippedHoverboard: bId,
-      }));
-    } else if (params.arcadeItem) {
-      applyArcadeItemUnlock(params.arcadeItem, false);
-    }
-  };
-
-  const handlePiLogin = async () => {
-    setPiAuthPending(true);
-    try {
-      const user = await authenticateWithPi();
-      setPiSessionVerified(true);
-      soundSynth.playUnlock();
-      updateSave((prev) => ({
-        ...prev,
-        piUser: user,
-        securityLogs: appendSecurityAudit(prev.securityLogs, {
-          category: 'auth',
-          status: 'verified',
-          message: `Authenticated @${user.username} via Pi App Studio server verification.`,
-        }),
-      }));
-      showToast(`Connected as @${user.username}`);
-      void syncPendingRuns();
-    } finally {
-      setPiAuthPending(false);
-    }
+    throw new Error(
+      'Pi Testnet payment is active exclusively for Metro Runner 3D Challenge (0.1 Testnet π). Use Training Coins in Store.',
+    );
   };
 
   const handleGuestMode = () => {
     soundSynth.playClick();
     setPiSessionVerified(false);
+    setPiAuthStatus('idle');
+    setPiAuthError(null);
     void logoutPiSession();
     updateSave((prev) => ({
       ...prev,
@@ -529,11 +450,21 @@ export default function App() {
     }
   };
 
-  const isVerifiedPiUser = piSessionVerified && save.piUser?.mode === 'pi';
-  const displayName = isVerifiedPiUser && save.piUser ? `@${save.piUser.username}` : 'Guest';
+  const verifiedMemoryUser = getVerifiedPiUser();
+  const isVerifiedPiUser = piSessionVerified && Boolean(verifiedMemoryUser);
+  const displayName = isVerifiedPiUser && verifiedMemoryUser ? `@${verifiedMemoryUser.username}` : 'Guest';
   const featuredGame = GAME_HUB_LIST.find((g) => g.id === selectedCarouselGame) || GAME_HUB_LIST[0];
   const featuredTournamentActive = hasActiveTournamentPass(save, featuredGame.id);
-  const piReady = isPiSdkLoaded() || isVerifiedPiUser;
+  const piSdkReady = piSdkStatus === 'ready' || isVerifiedPiUser;
+
+  const authButtonText =
+    piAuthStatus === 'signing_in'
+      ? 'Signing in...'
+      : piAuthStatus === 'error'
+        ? 'Try Pi Sign In Again'
+        : isVerifiedPiUser
+          ? displayName
+          : 'Sign in with Pi';
 
   // ACTIVE GAME VIEWPORT
   if (activeGame) {
@@ -558,26 +489,9 @@ export default function App() {
               return true;
             }}
             onReviveWithPi={async () => {
-              await createPiTestnetPayment({
-                amount: REVIVE_SHIELD_PI_COST,
-                memo: 'Metro Runner 3D: Instant Mid-Run Revive',
-                gameId: 'metro_runner',
-                itemId: 'mid_run_revive',
-              });
-              const verified = getVerifiedPiUser();
-              if (verified) {
-                setPiSessionVerified(true);
-                updateSave((prev) => ({
-                  ...prev,
-                  piUser: { uid: verified.uid, username: verified.username, mode: 'pi' },
-                }));
-              }
-              recordAudit({
-                category: 'payment',
-                status: 'verified',
-                message: 'Verified 0.1 Testnet π mid-run revive transaction.',
-              });
-              return true;
+              throw new Error(
+                'Use Training Coins or a Revive shield. Pi Testnet payment is active exclusively for Metro Runner 3D Challenge (0.1 Testnet π).',
+              );
             }}
             onConsumeScoreBooster={() => {
               if (save.consumables.runnerScoreBoosters <= 0) return false;
@@ -708,7 +622,7 @@ export default function App() {
                   <>
                     <Wifi className="w-3 h-3 text-cyan-400 shrink-0" />
                     <span className="truncate">
-                      {piReady ? 'Online · Pi Testnet Only' : 'Online · Practice Sync'}
+                      {piSdkReady ? 'Online · Pi Testnet Only' : 'Online · Practice Mode'}
                     </span>
                   </>
                 ) : (
@@ -738,12 +652,11 @@ export default function App() {
 
             <button
               type="button"
-              disabled={piAuthPending}
+              disabled={piAuthStatus === 'signing_in'}
               onClick={() => {
-                if (!isVerifiedPiUser && isOnline && isPiSdkLoaded()) {
+                if (!isVerifiedPiUser && isOnline && piSdkReady) {
                   void handlePiLogin().catch((err) => {
-                    showToast(err instanceof Error ? err.message : 'Unable to connect Pi Account');
-                    setHubTab('profile');
+                    showToast(err instanceof Error ? err.message : 'Unable to sign in with Pi');
                   });
                 } else {
                   setHubTab('profile');
@@ -760,12 +673,14 @@ export default function App() {
                   isVerifiedPiUser ? 'text-amber-400' : 'text-slate-950'
                 }`}
               />
-              <span className="max-w-[92px] truncate">
-                {piAuthPending
+              <span className="max-w-[108px] truncate">
+                {piAuthStatus === 'signing_in'
                   ? 'Signing in...'
-                  : isVerifiedPiUser
-                    ? displayName
-                    : 'Sign in π'}
+                  : piAuthStatus === 'error'
+                    ? 'Retry Pi'
+                    : isVerifiedPiUser
+                      ? displayName
+                      : 'Sign in π'}
               </span>
             </button>
 
@@ -786,15 +701,36 @@ export default function App() {
         {hubTab === 'games' && (
           <div className="h-full overflow-y-auto px-4 py-4 pb-24">
             <div className="mx-auto max-w-6xl space-y-5">
-              {!isVerifiedPiUser && isOnline && (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-amber-400/40 bg-[#1B1038] px-4 py-3">
-                  <div className="text-xs text-slate-200">
-                    <span className="font-semibold text-amber-300">Pi Pioneer Auth: </span>
-                    Sign in with your Pi account to unlock 0.1 π tournaments, global rankings &amp; verified sync.
+              {isOnline && piSdkStatus === 'missing' && !isVerifiedPiUser && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-rose-400/40 bg-rose-950/35 px-4 py-3">
+                  <div className="text-xs text-rose-100">
+                    Pi SDK not loaded. Open in Pi Browser
                   </div>
                   <button
                     type="button"
-                    disabled={piAuthPending}
+                    onClick={() => void handleRetryPiSdk()}
+                    className="min-h-[38px] shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-300/40 bg-rose-900/60 px-3.5 py-2 text-xs font-bold text-white hover:bg-rose-800/70 whitespace-nowrap"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              )}
+
+              {!isVerifiedPiUser && isOnline && piSdkStatus !== 'missing' && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-amber-400/40 bg-[#1B1038] px-4 py-3">
+                  <div className="text-xs text-slate-200 min-w-0">
+                    <div>
+                      <span className="font-semibold text-amber-300">Pi Pioneer Auth: </span>
+                      Tap Sign in with Pi to unlock Metro Runner 3D Challenge (0.1 Testnet π).
+                    </div>
+                    {piAuthError && (
+                      <div className="mt-1 text-amber-200 break-words">{piAuthError}</div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={piAuthStatus === 'signing_in'}
                     onClick={() => {
                       void handlePiLogin().catch((err) => {
                         showToast(err instanceof Error ? err.message : 'Unable to sign in with Pi.');
@@ -802,7 +738,7 @@ export default function App() {
                     }}
                     className="min-h-[40px] shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
                   >
-                    {piAuthPending ? 'Connecting Pi...' : 'Sign in with Pi'}
+                    {authButtonText}
                   </button>
                 </div>
               )}
@@ -865,7 +801,7 @@ export default function App() {
                       <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
                       <span>
                         {busyTournamentGame === featuredGame.id
-                          ? 'Entering...'
+                          ? 'Processing...'
                           : featuredTournamentActive
                             ? 'Tournament Active'
                             : '0.1 Testnet π Challenge'}
@@ -1050,8 +986,12 @@ export default function App() {
             save={save}
             isOnline={isOnline}
             isPiVerified={isVerifiedPiUser}
+            piSdkReady={piSdkReady}
+            piAuthStatus={piAuthStatus}
+            piAuthError={piAuthError}
             isEmbedded
             onPiLogin={handlePiLogin}
+            onRetrySdk={handleRetryPiSdk}
             onGuestMode={handleGuestMode}
             onToggleMute={handleToggleMute}
             onToggleHaptics={handleToggleHaptics}

@@ -1,12 +1,13 @@
 {
-  "rewrites": [
+  "headers": [
     {
-      "source": "/api/pi/payments/approve",
-      "destination": "/api/pi/approve"
-    },
-    {
-      "source": "/api/pi/payments/complete",
-      "destination": "/api/pi/complete"
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; script-src 'self' https://sdk.minepi.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://arcade-rho-two.vercel.app https://socialchain.app https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com https://fonts.googleapis.com https://fonts.gstatic.com; frame-src 'self' https://*.minepi.com https://*.pinet.com; frame-ancestors 'self' https://*.pinet.com https://*.minepi.com https://*.piappengine.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
+        }
+      ]
     }
   ]
 }

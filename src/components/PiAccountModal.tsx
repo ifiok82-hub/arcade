@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Smartphone, User, Volume2, VolumeX, WifiOff, X } from 'lucide-react';
-import { isPiSdkLoaded } from '../services/piNetwork';
+import { RefreshCw, ShieldCheck, Smartphone, User, Volume2, VolumeX, WifiOff, X } from 'lucide-react';
 import type { PlayerSaveData } from '../types/game';
 
 interface PiAccountModalProps {
   save: PlayerSaveData;
   isOnline: boolean;
   isPiVerified?: boolean;
+  piSdkReady?: boolean;
+  piAuthStatus?: 'idle' | 'signing_in' | 'error';
+  piAuthError?: string | null;
   isEmbedded?: boolean;
   onPiLogin: () => Promise<void>;
+  onRetrySdk?: () => Promise<void>;
   onGuestMode: () => void;
   onToggleMute: () => void;
   onToggleHaptics: () => void;
@@ -19,29 +22,42 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
   save,
   isOnline,
   isPiVerified = false,
+  piSdkReady = false,
+  piAuthStatus = 'idle',
+  piAuthError = null,
   isEmbedded = false,
   onPiLogin,
+  onRetrySdk,
   onGuestMode,
   onToggleMute,
   onToggleHaptics,
   onClose,
 }) => {
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const sdkAvailable = isPiSdkLoaded();
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [retryingSdk, setRetryingSdk] = useState(false);
   const { piUser } = save;
   const verifiedActive = isPiVerified && piUser?.mode === 'pi';
+  const loading = piAuthStatus === 'signing_in';
+  const displayedError = localError || piAuthError;
 
   const handleLogin = async () => {
-    setError(null);
-    setLoading(true);
+    setLocalError(null);
     try {
       await onPiLogin();
       onClose?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to connect to Pi Browser.');
+      setLocalError(err instanceof Error ? err.message : 'Unable to connect to Pi Browser.');
+    }
+  };
+
+  const handleRetrySdk = async () => {
+    if (!onRetrySdk) return;
+    setLocalError(null);
+    setRetryingSdk(true);
+    try {
+      await onRetrySdk();
     } finally {
-      setLoading(false);
+      setRetryingSdk(false);
     }
   };
 
@@ -73,8 +89,8 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
             </div>
             <div className="text-xs text-slate-400">
               {verifiedActive
-                ? 'Pi App Studio Verified Session · Payments Ready'
-                : 'Progress & unlocks saved locally in IndexedDB'}
+                ? 'Pi Testnet Verified Session · Payments Ready'
+                : 'Tap Sign in with Pi in Pi Browser to verify your account'}
             </div>
           </div>
         </div>
@@ -99,9 +115,26 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
         </div>
       </div>
 
-      {error && (
-        <div className="mt-3 rounded-xl border border-amber-400/30 bg-amber-950/40 p-3 text-xs text-amber-200">
-          {error}
+      {!piSdkReady && isOnline && (
+        <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-950/40 p-3 text-xs text-rose-200">
+          <span>Pi SDK not loaded. Open in Pi Browser</span>
+          {onRetrySdk && (
+            <button
+              type="button"
+              disabled={retryingSdk}
+              onClick={() => void handleRetrySdk()}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-300/40 bg-rose-900/50 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-rose-800/60 shrink-0"
+            >
+              <RefreshCw className={`w-3 h-3 ${retryingSdk ? 'animate-spin' : ''}`} />
+              <span>{retryingSdk ? 'Checking...' : 'Retry'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {displayedError && (
+        <div className="mt-3 rounded-xl border border-amber-400/35 bg-amber-950/40 p-3 text-xs text-amber-200 break-words">
+          {displayedError}
         </div>
       )}
 
@@ -121,10 +154,12 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
           className="w-full min-h-[48px] rounded-xl bg-amber-400 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50 transition-colors"
         >
           {loading
-            ? 'Connecting Pi Browser...'
-            : verifiedActive
-              ? 'Reconnect Pi Account'
-              : 'One-Tap Pi Login'}
+            ? 'Signing in...'
+            : piAuthStatus === 'error'
+              ? 'Try Pi Sign In Again'
+              : verifiedActive
+                ? 'Reconnect Pi Account'
+                : 'Sign in with Pi'}
         </button>
 
         <button
@@ -173,14 +208,14 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
         <div className="font-display font-bold text-amber-300">Official Pi Ecosystem Security Notice</div>
         <p className="mt-1">
           Never share your Pi Wallet passphrase. Pi Arcade will never ask for your passphrase.
-          Offline Practice Mode awards non-transferable Training Coins; all live Pi transactions execute strictly through official merchant Pi.createPayment().
+          Offline Practice Mode awards non-transferable Training Coins; all live Pi Testnet transactions execute strictly through official merchant Pi.createPayment().
         </p>
       </div>
 
       <p className="mt-4 text-xs leading-relaxed text-slate-400">
-        {sdkAvailable
-          ? 'Pi SDK detected. Use Pi Browser for @username login and official Pi Testnet merchant transactions (Mainnet disabled).'
-          : 'Playing outside Pi Browser? Earn non-transferable Training Coins offline or open inside Pi Browser (pinet.com) for Pi SDK login & 0.1 Testnet π tournaments.'}
+        {piSdkReady
+          ? 'Pi SDK detected. Use Pi Browser for @username login and official Pi Testnet Metro Runner 3D Challenge (0.1 Testnet π).'
+          : 'Playing outside Pi Browser? Earn non-transferable Training Coins offline or open inside Pi Browser (pinet.com) for Pi SDK login & 0.1 Testnet π Challenge.'}
       </p>
     </div>
   );

@@ -54,7 +54,7 @@ interface MetroRunnerViewProps {
 export const MetroRunnerView: React.FC<MetroRunnerViewProps> = ({
   save,
   isOnline,
-  isPiUser,
+  isPiUser: _isPiUser,
   onUseReviveShield,
   onUseReviveCoins,
   onReviveWithPi,

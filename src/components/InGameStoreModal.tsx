@@ -18,7 +18,7 @@ export const InGameStoreModal: React.FC<InGameStoreModalProps> = ({
   gameId,
   save,
   isOnline,
-  isPiUser,
+  isPiUser: _isPiUser,
   onClose,
   onBuyWithCoins,
   onEquipItem,
