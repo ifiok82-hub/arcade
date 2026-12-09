@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Coins,
   Crosshair,
   Flame,
   Gamepad2,
@@ -504,7 +505,7 @@ export default function App() {
     piAuthStatus === 'signing_in'
       ? 'Signing in...'
       : piAuthStatus === 'not_pi_browser'
-        ? 'Open in Pi Browser'
+        ? 'Open in Real Pi Browser'
         : piAuthStatus === 'error'
           ? 'Try Pi Sign In Again'
           : isVerifiedPiUser
@@ -684,12 +685,10 @@ export default function App() {
             <PWAInstallButton />
 
             <div
-              title="Non-transferable Training Coins earned in offline & practice play"
+              title="Non-transferable in-game Training Coins earned in play"
               className="flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-[#1F1240] px-2.5 py-1.5"
             >
-              <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 font-serif text-[10px] font-bold text-[#1B0D36]">
-                π
-              </span>
+              <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               <span className="font-mono-num text-xs sm:text-sm font-bold text-amber-300">
                 {save.totalCoins.toLocaleString()}
               </span>

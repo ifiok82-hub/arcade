@@ -11,7 +11,11 @@ const PI_AUTH_TIMEOUT_MS = 10_000;
 export const CHALLENGE_PRODUCT_ID = 'metro-runner-3d-challenge';
 
 export const NOT_REAL_PI_BROWSER_MESSAGE =
-  'STOP - You are NOT in Pi Browser. This screen is a WebView/Chrome/preview - Pi popups can NEVER appear here. Close this app completely, open the REAL Pi Browser app (purple Pi icon from Play Store), then in Pi Browser type https://arcade-rho-two.vercel.app/ and tap Sign in. Do NOT test in Chrome, WebView, Telegram, Pi App Studio preview.';
+  'STOP - You are NOT in Pi Browser. - This is a WebView/Chrome WebView, Pi popups can NEVER appear here. Close this completely, do NOT tap Sign in again here, open the REAL Pi Browser app (purple Pi icon from Play Store), then in Pi Browser type https://arcade-rho-two.vercel.app/ and tap Sign in.';
+
+export function buildNotRealPiBrowserMessage(ua: string): string {
+  return `STOP - You are NOT in Pi Browser. UA = ${ua} - This is a WebView/Chrome WebView, Pi popups can NEVER appear here. Close this completely, do NOT tap Sign in again here, open the REAL Pi Browser app (purple Pi icon from Play Store), then in Pi Browser type https://arcade-rho-two.vercel.app/ and tap Sign in.`;
+}
 
 export class PiNotRealBrowserError extends Error {
   constructor(message = NOT_REAL_PI_BROWSER_MESSAGE) {
@@ -104,18 +108,20 @@ export function clearPiSessionMemory(): void {
 export function detectPiBrowser(): {
   hasWindowPi: boolean;
   isRealPiBrowser: boolean;
+  isWebView: boolean;
   userAgent: string;
   origin: string;
 } {
   if (typeof window === 'undefined') {
-    return { hasWindowPi: false, isRealPiBrowser: false, userAgent: '', origin: '' };
+    return { hasWindowPi: false, isRealPiBrowser: false, isWebView: false, userAgent: '', origin: '' };
   }
   const win = window as PiSDKWindow;
   const userAgent = navigator.userAgent || '';
   const hasWindowPi = Boolean(win.Pi);
   const isRealPiBrowser = /PiBrowser/i.test(userAgent);
+  const isWebView = /\bwv\b/i.test(userAgent);
   const origin = window.location.origin || '';
-  return { hasWindowPi, isRealPiBrowser, userAgent, origin };
+  return { hasWindowPi, isRealPiBrowser, isWebView, userAgent, origin };
 }
 
 export function isPiSdkLoaded(): boolean {
@@ -123,10 +129,17 @@ export function isPiSdkLoaded(): boolean {
   return Boolean((window as PiSDKWindow).Pi);
 }
 
+export function isSandboxHostname(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
 /**
  * Initializes Pi SDK ONCE ON PAGE LOAD ONLY:
- * await Pi.init({ version: "2.0", sandbox: true }) guarded by window.__piDone.
- * NEVER called inside tap handlers so Pi.authenticate / Pi.createPayment keep the live user gesture.
+ * - On live HTTPS (arcade-rho-two.vercel.app / pinet.com) inside real mobile Pi Browser,
+ *   sandbox MUST be false so sdk.minepi.com connects to the Pi Browser native bridge rather than sandbox.minepi.com.
+ * - On localhost/127.0.0.1, sandbox is true.
  */
 export async function initPiOnPageLoad(): Promise<'ready' | 'missing'> {
   if (typeof window === 'undefined') return 'missing';
@@ -134,9 +147,10 @@ export async function initPiOnPageLoad(): Promise<'ready' | 'missing'> {
   if (!win.Pi) return 'missing';
   if (win.__piDone) return 'ready';
   win.__piDone = true;
+  const sandbox = isSandboxHostname();
   try {
-    await win.Pi.init({ version: '2.0', sandbox: true });
-    console.log('[PiAuth] Pi.init({ version: "2.0", sandbox: true }) completed on page load');
+    await win.Pi.init({ version: '2.0', sandbox });
+    console.log('[PiAuth] Pi.init completed on page load:', { version: '2.0', sandbox });
   } catch (err) {
     win.__piDone = false;
     console.error('[PiAuth] Pi.init on page load failed:', err);
@@ -208,9 +222,8 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
 }
 
 function buildDiagnosticsSuffix(): string {
-  const { hasWindowPi, isRealPiBrowser, userAgent, origin } = detectPiBrowser();
-  const shortUa = userAgent.slice(0, 120);
-  return `Pi exists: ${hasWindowPi} | isRealPiBrowser: ${isRealPiBrowser} | Origin: ${origin} | UA: ${shortUa}`;
+  const { hasWindowPi, isRealPiBrowser, isWebView, userAgent, origin } = detectPiBrowser();
+  return `Pi exists: ${hasWindowPi} | isRealPiBrowser: ${isRealPiBrowser} | isWebView: ${isWebView} | Sandbox: ${isSandboxHostname()} | Origin: ${origin} | UA: ${userAgent}`;
 }
 
 /**
@@ -222,8 +235,9 @@ function buildDiagnosticsSuffix(): string {
  */
 export function signInWithPi(): Promise<PiUser> {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-  if (!/PiBrowser/i.test(ua)) {
-    return Promise.reject(new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE));
+  const isRealPiBrowser = /PiBrowser/i.test(ua);
+  if (!isRealPiBrowser) {
+    return Promise.reject(new PiNotRealBrowserError(buildNotRealPiBrowserMessage(ua)));
   }
 
   const win = window as PiSDKWindow;
@@ -368,7 +382,7 @@ export function payMetroRunnerChallenge(
   }
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
   if (!/PiBrowser/i.test(ua)) {
-    return Promise.reject(new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE));
+    return Promise.reject(new PiNotRealBrowserError(buildNotRealPiBrowserMessage(ua)));
   }
   if (!navigator.onLine) {
     return Promise.reject(new Error('Internet connection required for 0.1 Testnet π Challenge.'));
@@ -382,7 +396,7 @@ export function payMetroRunnerChallenge(
     let settled = false;
 
     try {
-      void win.Pi!.createPayment(
+      const payCall = win.Pi!.createPayment(
         {
           amount: 0.1,
           memo: 'Metro Runner 3D Challenge',
@@ -523,6 +537,15 @@ export function payMetroRunnerChallenge(
           },
         },
       );
+      if (payCall && typeof (payCall as Promise<unknown>).catch === 'function') {
+        void (payCall as Promise<unknown>).catch((err: unknown) => {
+          if (!settled) {
+            settled = true;
+            const msg = err instanceof Error ? err.message : String(err);
+            reject(new Error(`Payment error: ${msg}`));
+          }
+        });
+      }
     } catch (syncErr) {
       if (!settled) {
         settled = true;

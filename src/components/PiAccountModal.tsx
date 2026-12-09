@@ -158,7 +158,7 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
           {loading
             ? 'Signing in...'
             : piAuthStatus === 'not_pi_browser'
-              ? 'Open in Pi Browser'
+              ? 'Open in Real Pi Browser'
               : piAuthStatus === 'error'
                 ? 'Try Pi Sign In Again'
                 : verifiedActive
