@@ -7,7 +7,7 @@ interface PiAccountModalProps {
   isOnline: boolean;
   isPiVerified?: boolean;
   piSdkReady?: boolean;
-  piAuthStatus?: 'idle' | 'signing_in' | 'error';
+  piAuthStatus?: 'idle' | 'signing_in' | 'error' | 'not_pi_browser';
   piAuthError?: string | null;
   isEmbedded?: boolean;
   onPiLogin: () => Promise<void>;
@@ -118,7 +118,7 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
       {!piSdkReady && isOnline && (
         <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-950/40 p-3 text-xs text-rose-200">
           <span className="break-words">
-            Pi SDK missing - open in Pi Browser via PiNet URL: https://apppiarcadegamin2281.pinet.com
+            Pi SDK missing - open https://arcade-rho-two.vercel.app/ inside the REAL Pi Browser app
           </span>
           {onRetrySdk && (
             <button
@@ -157,11 +157,13 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
         >
           {loading
             ? 'Signing in...'
-            : piAuthStatus === 'error'
-              ? 'Try Pi Sign In Again'
-              : verifiedActive
-                ? 'Reconnect Pi Account'
-                : 'Sign in with Pi'}
+            : piAuthStatus === 'not_pi_browser'
+              ? 'Open in Pi Browser'
+              : piAuthStatus === 'error'
+                ? 'Try Pi Sign In Again'
+                : verifiedActive
+                  ? 'Reconnect Pi Account'
+                  : 'Sign in with Pi'}
         </button>
 
         <button
@@ -216,8 +218,8 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
 
       <p className="mt-4 text-xs leading-relaxed text-slate-400">
         {piSdkReady
-          ? 'Pi SDK detected. Use Pi Browser for @username login and official Pi Testnet Metro Runner 3D Challenge (0.1 Testnet π).'
-          : 'Playing outside Pi Browser? Earn non-transferable Training Coins offline or open inside Pi Browser (pinet.com) for Pi SDK login & 0.1 Testnet π Challenge.'}
+          ? 'Pi SDK detected. Use the real Pi Browser app for @username login and official Pi Testnet Metro Runner 3D Challenge (0.1 Testnet π).'
+          : 'Playing outside Pi Browser? Earn non-transferable Training Coins offline or open https://arcade-rho-two.vercel.app/ inside the REAL Pi Browser app for Pi SDK login & 0.1 Testnet π Challenge.'}
       </p>
     </div>
   );

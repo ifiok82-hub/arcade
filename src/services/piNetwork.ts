@@ -1,29 +1,31 @@
 import { createGameplayHash, createNonce } from './integrity';
 import type { GameId, LeaderboardEntry, PiUser, RunRecord } from '../types/game';
 
-const VERCEL_BACKEND_ORIGIN = 'https://arcade-rho-two.vercel.app';
-const PI_APPROVE_URL = `${VERCEL_BACKEND_ORIGIN}/api/pi/payments/approve`;
-const PI_COMPLETE_URL = `${VERCEL_BACKEND_ORIGIN}/api/pi/payments/complete`;
-const PI_RESUME_URL = `${VERCEL_BACKEND_ORIGIN}/api/pi/resume`;
-const PINET_APP_URL = 'https://apppiarcadegamin2281.pinet.com';
+export const VERCEL_APP_URL = 'https://arcade-rho-two.vercel.app';
+const PI_APPROVE_URL = `${VERCEL_APP_URL}/api/pi/payments/approve`;
+const PI_COMPLETE_URL = `${VERCEL_APP_URL}/api/pi/payments/complete`;
+const PI_RESUME_URL = `${VERCEL_APP_URL}/api/pi/resume`;
 const APP_STUDIO_LOGIN_URL =
   'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
 const PI_AUTH_TIMEOUT_MS = 10_000;
 export const CHALLENGE_PRODUCT_ID = 'metro-runner-3d-challenge';
 
-const VITE_ENV = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-const PI_NETWORK_MODE = String(VITE_ENV?.VITE_PI_NETWORK || 'testnet').toLowerCase();
-export const PI_SANDBOX_MODE =
-  PI_NETWORK_MODE === 'mainnet'
-    ? false
-    : String(VITE_ENV?.VITE_PI_SANDBOX ?? 'true').toLowerCase() !== 'false';
+export const NOT_REAL_PI_BROWSER_MESSAGE =
+  'STOP - You are NOT in Pi Browser. This screen is a WebView/Chrome/preview - Pi popups can NEVER appear here. Close this app completely, open the REAL Pi Browser app (purple Pi icon from Play Store), then in Pi Browser type https://arcade-rho-two.vercel.app/ and tap Sign in. Do NOT test in Chrome, WebView, Telegram, Pi App Studio preview.';
+
+export class PiNotRealBrowserError extends Error {
+  constructor(message = NOT_REAL_PI_BROWSER_MESSAGE) {
+    super(message);
+    this.name = 'PiNotRealBrowserError';
+  }
+}
 
 export function getPiApiUrl(apiPath: string): string {
   const normalized = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
   if (typeof window !== 'undefined') {
     const host = window.location.hostname.toLowerCase();
     if (host.endsWith('.pinet.com') || host === 'pinet.com') {
-      return `${VERCEL_BACKEND_ORIGIN}${normalized}`;
+      return `${VERCEL_APP_URL}${normalized}`;
     }
   }
   return normalized;
@@ -36,8 +38,8 @@ interface PiSDKPaymentData {
 }
 
 interface PiSDKPaymentCallbacks {
-  onReadyForServerApproval: (paymentId: string) => void;
-  onReadyForServerCompletion: (paymentId: string, txid: string) => void;
+  onReadyForServerApproval: (paymentId: string) => void | Promise<void>;
+  onReadyForServerCompletion: (paymentId: string, txid: string) => void | Promise<void>;
   onCancel: (paymentId: string) => void;
   onError: (error: Error, payment?: unknown) => void;
 }
@@ -45,12 +47,6 @@ interface PiSDKPaymentCallbacks {
 interface PiIncompletePayment {
   identifier?: string;
   transaction?: { txid?: string } | null;
-  status?: {
-    developer_approved?: boolean;
-    developer_completed?: boolean;
-    cancelled?: boolean;
-    user_cancelled?: boolean;
-  };
 }
 
 interface PiSDKWindow extends Window {
@@ -59,12 +55,15 @@ interface PiSDKWindow extends Window {
   __pendingPayment?: string | null;
   __pendingPaymentTxid?: string | null;
   Pi?: {
-    init: (config: { version: string; sandbox?: boolean }) => Promise<void> | void;
+    init: (config: { version: string }) => Promise<void> | void;
     authenticate: (
       scopes: string[],
       onIncompletePaymentFound?: (payment: unknown) => void,
     ) => Promise<{ accessToken: string; user?: { uid?: string; username?: string } }>;
-    createPayment: (paymentData: PiSDKPaymentData, callbacks: PiSDKPaymentCallbacks) => void;
+    createPayment: (
+      paymentData: PiSDKPaymentData,
+      callbacks: PiSDKPaymentCallbacks,
+    ) => Promise<unknown> | void;
   };
 }
 
@@ -82,7 +81,7 @@ export function setOnChallengeRecovered(handler: (() => void) | null): void {
 }
 
 export function getSessionToken(): string | null {
-  return inMemoryBackendSessionToken || inMemoryAppStudioToken;
+  return inMemoryAppStudioToken;
 }
 
 export function getVerifiedPiUser(): { uid: string; username: string } | null {
@@ -104,19 +103,19 @@ export function clearPiSessionMemory(): void {
 
 export function detectPiBrowser(): {
   hasWindowPi: boolean;
-  isPiBrowser: boolean;
+  isRealPiBrowser: boolean;
   userAgent: string;
   origin: string;
 } {
   if (typeof window === 'undefined') {
-    return { hasWindowPi: false, isPiBrowser: false, userAgent: '', origin: '' };
+    return { hasWindowPi: false, isRealPiBrowser: false, userAgent: '', origin: '' };
   }
   const win = window as PiSDKWindow;
   const userAgent = navigator.userAgent || '';
   const hasWindowPi = Boolean(win.Pi);
-  const isPiBrowser = /PiBrowser|Pi Network/i.test(userAgent) || hasWindowPi;
+  const isRealPiBrowser = /PiBrowser/i.test(userAgent);
   const origin = window.location.origin || '';
-  return { hasWindowPi, isPiBrowser, userAgent, origin };
+  return { hasWindowPi, isRealPiBrowser, userAgent, origin };
 }
 
 export function isPiSdkLoaded(): boolean {
@@ -125,24 +124,19 @@ export function isPiSdkLoaded(): boolean {
 }
 
 /**
- * Initializes Pi SDK synchronously & strictly ONCE using window.__piDone guard.
- * Passes { version: "2.0", sandbox: true } on Testnet (false on Mainnet).
- * Calling synchronously guarantees no await breaks user-gesture popup activation.
+ * Calls Pi.init({ version: "2.0" }) EXACTLY ONCE inside a user tap handler,
+ * guarded by window.__piDone. Does NOT pass sandbox (auto-detected by Pi SDK).
  */
-export function initPiSdkOnce(): boolean {
-  if (typeof window === 'undefined') return false;
+async function ensurePiInitOnce(): Promise<void> {
+  if (typeof window === 'undefined') return;
   const win = window as PiSDKWindow;
-  if (win.__piDone) return true;
-  if (!win.Pi) return false;
-  try {
-    void win.Pi.init({ version: '2.0', sandbox: PI_SANDBOX_MODE });
-    win.__piDone = true;
-    console.log('[PiAuth] Pi.init completed once:', { version: '2.0', sandbox: PI_SANDBOX_MODE });
-    return true;
-  } catch (err) {
-    console.error('[PiAuth] Pi.init error:', err);
-    return false;
+  if (win.__piDone) return;
+  if (!win.Pi) {
+    throw new Error('Pi SDK missing');
   }
+  await win.Pi.init({ version: '2.0' });
+  win.__piDone = true;
+  console.log('[PiAuth] Pi.init({ version: "2.0" }) completed once');
 }
 
 /**
@@ -162,7 +156,7 @@ function onIncompletePaymentFound(p: unknown): void {
 
 async function exchangeBackendSession(accessToken: string): Promise<string | null> {
   try {
-    const res = await fetch(`${VERCEL_BACKEND_ORIGIN}/api/pi/auth/login`, {
+    const res = await fetch(`${VERCEL_APP_URL}/api/pi/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accessToken }),
@@ -209,43 +203,37 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
 }
 
 function buildDiagnosticsSuffix(): string {
-  const { hasWindowPi, userAgent, origin } = detectPiBrowser();
-  const shortUa = userAgent.slice(0, 80);
-  return `Pi exists: ${hasWindowPi} | Sandbox: ${PI_SANDBOX_MODE} | Origin: ${origin} | UA: ${shortUa}`;
+  const { hasWindowPi, isRealPiBrowser, userAgent, origin } = detectPiBrowser();
+  const shortUa = userAgent.slice(0, 120);
+  return `Pi exists: ${hasWindowPi} | isRealPiBrowser: ${isRealPiBrowser} | Origin: ${origin} | UA: ${shortUa}`;
 }
 
 /**
  * Tap-only Pi Sign-In (Popup 1):
- * - Calls Pi.authenticate(['username', 'payments'], onIncompletePaymentFound)
- *   SYNCHRONOUSLY in the button click stack (no await before authenticate!).
- * - Guarded by window.__authBusy and 10-second timeout.
+ * 1) Hard-gates on real Pi Browser (/PiBrowser/i.test(UA)).
+ * 2) Calls Pi.init({ version: "2.0" }) once inside tap handler (no sandbox param).
+ * 3) Calls Pi.authenticate(['username', 'payments'], onIncompletePaymentFound) with 10s timeout.
+ * 4) Verifies accessToken via App Studio login endpoint; stores sessionToken in memory only.
+ * 5) Resumes any incomplete payment AFTER auth succeeds in a separate non-blocking try/catch.
  */
 export async function signInWithPi(onStatus?: (msg: string) => void): Promise<PiUser> {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isRealPiBrowser = /PiBrowser/i.test(ua);
+  if (!isRealPiBrowser) {
+    throw new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE);
+  }
+
   const win = window as PiSDKWindow;
   if (win.__authBusy) {
     throw new Error('Sign-in is already waiting for Pi popup.');
   }
-
-  const diag = detectPiBrowser();
-  console.log('[PiAuth] signInWithPi:', {
-    ...diag,
-    piDone: Boolean(win.__piDone),
-    sandbox: PI_SANDBOX_MODE,
-  });
 
   if (!navigator.onLine) {
     throw new Error('Offline mode active. Reconnect inside Pi Browser to sign in with Pi.');
   }
 
   if (!win.Pi) {
-    throw new Error(
-      `Pi SDK missing - open in Pi Browser (${PINET_APP_URL}). ${buildDiagnosticsSuffix()}`,
-    );
-  }
-
-  // Ensure Pi.init ran once synchronously before calling authenticate
-  if (!win.__piDone) {
-    initPiSdkOnce();
+    throw new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`);
   }
 
   win.__authBusy = true;
@@ -253,16 +241,13 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
 
   let timer: number | undefined;
   try {
-    // Trigger Pi.authenticate IMMEDIATELY without any prior await
+    await ensurePiInitOnce();
+
     const authPromise = win.Pi.authenticate(['username', 'payments'], onIncompletePaymentFound);
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = window.setTimeout(() => {
         win.__authBusy = false;
-        reject(
-          new Error(
-            `Pi did not answer - open ${PINET_APP_URL} in Pi Browser. ${buildDiagnosticsSuffix()}`,
-          ),
-        );
+        reject(new Error(`Pi sign-in timed out after 10s. ${buildDiagnosticsSuffix()}`));
       }, PI_AUTH_TIMEOUT_MS);
     });
 
@@ -310,7 +295,11 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
     inMemoryBackendSessionToken = await exchangeBackendSession(cleanAccessToken);
 
     if (win.__pendingPayment) {
-      void resumePayment(win.__pendingPayment, win.__pendingPaymentTxid).catch(() => {});
+      try {
+        void resumePayment(win.__pendingPayment, win.__pendingPaymentTxid).catch(() => {});
+      } catch {
+        // Never block login on pending resume
+      }
     }
 
     return {
@@ -325,11 +314,7 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
     const code = e?.code ?? 'none';
     console.error('PI AUTH ERROR:', msg, err);
 
-    if (
-      msg.includes('Pi did not answer') ||
-      msg.includes('Pi SDK missing - open in Pi Browser') ||
-      msg.includes('Offline mode active.')
-    ) {
+    if (msg.includes('Pi exists:') || msg.includes('Offline mode active.')) {
       throw new Error(msg);
     }
     throw new Error(`Sign-in failed: ${msg} (code: ${code}). ${buildDiagnosticsSuffix()}`);
@@ -344,7 +329,7 @@ export async function logoutPiSession(): Promise<void> {
   clearPiSessionMemory();
   if (!token || !navigator.onLine) return;
   try {
-    await fetch(getPiApiUrl('/api/pi/auth/logout'), {
+    await fetch(`${VERCEL_APP_URL}/api/pi/auth/logout`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -355,37 +340,39 @@ export async function logoutPiSession(): Promise<void> {
 
 /**
  * Payment Popup 2 — Metro Runner 3D Challenge (0.1 Testnet π):
- * - Calls Pi.createPayment SYNCHRONOUSLY inside button tap (no prior await!).
+ * - Checks sessionToken + real Pi Browser first.
+ * - Ensures Pi.init({ version: "2.0" }) once, then calls Pi.createPayment directly on tap.
  * - onReadyForServerApproval calls absolute https://arcade-rho-two.vercel.app/api/pi/payments/approve.
- * - onReadyForServerCompletion calls absolute https://arcade-rho-two.vercel.app/api/pi/payments/complete
- *   and resolves ONLY when completed === true. Throws/rejects on any approval or completion failure.
+ * - onReadyForServerCompletion calls absolute https://arcade-rho-two.vercel.app/api/pi/payments/complete.
  */
-export function payMetroRunnerChallenge(
+export async function payMetroRunnerChallenge(
   onStatus?: (msg: string) => void,
 ): Promise<{
   paymentId: string;
   txid: string;
   completed: boolean;
 }> {
+  if (!inMemoryAppStudioToken || !inMemoryVerifiedUser || !paymentsScopeGranted) {
+    throw new Error('Sign in first');
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  if (!/PiBrowser/i.test(ua)) {
+    throw new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE);
+  }
   if (!navigator.onLine) {
-    return Promise.reject(new Error('Internet connection required for 0.1 Testnet π Challenge.'));
+    throw new Error('Internet connection required for 0.1 Testnet π Challenge.');
   }
   const win = window as PiSDKWindow;
   if (!win.Pi) {
-    return Promise.reject(new Error(`Pi SDK missing - open in Pi Browser (${PINET_APP_URL}).`));
-  }
-  if (!inMemoryAppStudioToken || !inMemoryVerifiedUser || !paymentsScopeGranted) {
-    return Promise.reject(new Error('Sign in first'));
+    throw new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`);
   }
 
-  if (!win.__piDone) {
-    initPiSdkOnce();
-  }
+  await ensurePiInitOnce();
 
   return new Promise((resolve, reject) => {
     let settled = false;
 
-    win.Pi!.createPayment(
+    void win.Pi!.createPayment(
       {
         amount: 0.1,
         memo: 'Metro Runner 3D Challenge',
@@ -397,7 +384,7 @@ export function payMetroRunnerChallenge(
       },
       {
         onReadyForServerApproval: async (paymentId: string) => {
-          onStatus?.(`Approving payment ${paymentId}...`);
+          onStatus?.(`Approving ${paymentId}...`);
           try {
             const r = await fetch(PI_APPROVE_URL, {
               method: 'POST',
@@ -411,8 +398,8 @@ export function payMetroRunnerChallenge(
             });
             const ct = (r.headers.get('content-type') || '').toLowerCase();
             if (!ct.includes('application/json')) {
-              console.log('APPROVE RESULT', r.status, 'non-JSON');
-              const err = new Error(`Approve failed: HTTP ${r.status}`);
+              console.log('APPROVE', r.status, 'non-JSON');
+              const err = new Error(`Approve failed: ${r.status}`);
               if (!settled) {
                 settled = true;
                 reject(err);
@@ -424,7 +411,7 @@ export function payMetroRunnerChallenge(
               approved?: boolean;
               error?: string;
             };
-            console.log('APPROVE RESULT', r.status, o);
+            console.log('APPROVE', r.status, o);
             if (!r.ok || !o.approved) {
               const err = new Error(`Approve failed: ${o.error || r.status}`);
               if (!settled) {
@@ -446,7 +433,6 @@ export function payMetroRunnerChallenge(
           }
         },
         onReadyForServerCompletion: async (paymentId: string, txid: string) => {
-          onStatus?.(`Completing ${paymentId} tx ${txid}`);
           try {
             const r = await fetch(PI_COMPLETE_URL, {
               method: 'POST',
@@ -460,8 +446,8 @@ export function payMetroRunnerChallenge(
             });
             const ct = (r.headers.get('content-type') || '').toLowerCase();
             if (!ct.includes('application/json')) {
-              console.log('COMPLETE RESULT', r.status, 'non-JSON');
-              const err = new Error(`Complete failed: HTTP ${r.status}`);
+              console.log('COMPLETE', r.status, 'non-JSON');
+              const err = new Error(`Complete failed: ${r.status}`);
               if (!settled) {
                 settled = true;
                 reject(err);
@@ -472,7 +458,7 @@ export function payMetroRunnerChallenge(
               completed?: boolean;
               error?: string;
             };
-            console.log('COMPLETE RESULT', r.status, o);
+            console.log('COMPLETE', r.status, o);
             if (!r.ok || !o.completed) {
               const err = new Error(`Complete failed: ${o.error || r.status}`);
               if (!settled) {
@@ -498,7 +484,7 @@ export function payMetroRunnerChallenge(
         },
         onCancel: (paymentId: string) => {
           if (inMemoryBackendSessionToken) {
-            void fetch(`${VERCEL_BACKEND_ORIGIN}/api/pi/cancel`, {
+            void fetch(`${VERCEL_APP_URL}/api/pi/cancel`, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
