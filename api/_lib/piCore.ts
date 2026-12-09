@@ -53,7 +53,7 @@ const MAX_SCORE_PER_GAME: Record<string, number> = {
 };
 
 export function getPiNetworkApiKey(): string {
-  return (process.env.PI_API_KEY || process.env.PI_NETWORK_API_KEY || '').trim();
+  return (process.env.PI_NETWORK_API_KEY || process.env.PI_API_KEY || '').trim();
 }
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
@@ -348,26 +348,29 @@ export function validatePiChallengePayment(
   verifiedUid?: string,
 ): { ok: true } | { ok: false; status: number; error: string } {
   if (piPayment.direction !== 'user_to_app') {
-    return { ok: false, status: 400, error: 'Unsupported payment direction (expected user_to_app).' };
+    return { ok: false, status: 400, error: 'validation failed: direction must be user_to_app.' };
   }
   if (piPayment.network === 'Pi Network') {
     return {
       ok: false,
       status: 400,
-      error: `Pi Mainnet is disabled. Only ${PI_ALLOWED_NETWORK} payments are permitted (received ${piPayment.network}).`,
+      error: `validation failed: Pi Mainnet is disabled (received ${piPayment.network}).`,
     };
   }
   if (!piPayment.user_uid) {
-    return { ok: false, status: 400, error: 'Payment record from Pi Platform is missing user_uid.' };
+    return { ok: false, status: 400, error: 'validation failed: missing user_uid from Pi Platform.' };
   }
   if (verifiedUid && piPayment.user_uid !== verifiedUid) {
-    return { ok: false, status: 403, error: 'Payment user_uid does not match authenticated Pioneer.' };
+    return { ok: false, status: 403, error: 'validation failed: user_uid does not match authenticated Pioneer.' };
   }
   if (piPayment.status?.cancelled || piPayment.status?.user_cancelled) {
-    return { ok: false, status: 409, error: 'Payment was cancelled.' };
+    return { ok: false, status: 409, error: 'validation failed: payment was cancelled.' };
   }
   if (typeof piPayment.amount !== 'number' || Math.abs(piPayment.amount - CHALLENGE_OFFER.amount) > 1e-6) {
-    return { ok: false, status: 400, error: 'Payment amount does not match 0.1 Testnet π.' };
+    return { ok: false, status: 400, error: 'validation failed: amount must be 0.1 Testnet π.' };
+  }
+  if (piPayment.memo !== CHALLENGE_OFFER.memo) {
+    return { ok: false, status: 400, error: 'validation failed: memo mismatch.' };
   }
   const metaProduct = piPayment.metadata?.product;
   const metaGame = piPayment.metadata?.game;
@@ -377,7 +380,7 @@ export function validatePiChallengePayment(
     metaGame !== CHALLENGE_OFFER.metadata.game ||
     metaType !== CHALLENGE_OFFER.metadata.type
   ) {
-    return { ok: false, status: 400, error: 'Invalid payment metadata for Metro Runner 3D Challenge.' };
+    return { ok: false, status: 400, error: 'validation failed: invalid challenge metadata.' };
   }
   return { ok: true };
 }
@@ -674,19 +677,23 @@ export async function handleApprovePayment(req: IncomingMessage, res: ServerResp
           Authorization: `Key ${apiKey}`,
           'Content-Type': 'application/json',
         },
+        body: JSON.stringify({}),
       });
       if (!piRes.ok) {
         const errMessage = await extractPiErrorMessage(piRes, 'Pi Testnet approval failed');
-        sendJson(res, piRes.status, { error: errMessage });
+        console.error('[PiApprove] Pi Platform approve failed:', piPaymentId, piRes.status, errMessage);
+        sendJson(res, 502, { error: `Pi approve failed (${piRes.status}): ${errMessage}` });
         return;
       }
       approvedData = (await piRes.json()) as PiPlatformPayment;
+      console.log('[PiApprove] Approved payment:', piPaymentId, piRes.status);
     }
 
     targetOrder.status = 'approved';
     writePayments(orders);
     sendJson(res, 200, { ok: true, approved: true, payment: approvedData });
   } catch (err) {
+    console.error('[PiApprove] Unexpected error:', err);
     sendJson(res, 500, {
       error: err instanceof Error ? err.message : 'Unexpected error approving payment.',
     });
@@ -718,7 +725,7 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
 
     const apiKey = getPiNetworkApiKey();
     if (!apiKey) {
-      sendJson(res, 503, { error: 'PI_API_KEY is not configured on the server.' });
+      sendJson(res, 503, { error: 'PI_NETWORK_API_KEY is not configured on the server.' });
       return;
     }
 
@@ -807,10 +814,12 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
       });
       if (!piRes.ok) {
         const errMessage = await extractPiErrorMessage(piRes, 'Pi Testnet completion failed');
-        sendJson(res, piRes.status, { error: errMessage });
+        console.error('[PiComplete] Pi Platform complete failed:', piPaymentId, piRes.status, errMessage);
+        sendJson(res, 502, { error: `Pi complete failed (${piRes.status}): ${errMessage}` });
         return;
       }
       completedData = (await piRes.json()) as PiPlatformPayment;
+      console.log('[PiComplete] Completed payment:', piPaymentId, txid, piRes.status);
     }
 
     if (!completedData.status?.developer_completed || completedData.status?.transaction_verified === false) {
@@ -831,6 +840,7 @@ export async function handleCompletePayment(req: IncomingMessage, res: ServerRes
       payment: completedData,
     });
   } catch (err) {
+    console.error('[PiComplete] Unexpected error:', err);
     sendJson(res, 500, {
       error: err instanceof Error ? err.message : 'Unexpected error completing payment.',
     });
@@ -845,10 +855,6 @@ export async function handleResumePayment(req: IncomingMessage, res: ServerRespo
   }
   try {
     const verifiedUser = getAuthenticatedPiUser(req);
-    if (!verifiedUser) {
-      sendJson(res, 401, { error: 'Pi authentication required to resume incomplete payments.' });
-      return;
-    }
 
     const body = await readJsonBody(req);
     const piPaymentId = typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
@@ -866,13 +872,13 @@ export async function handleResumePayment(req: IncomingMessage, res: ServerRespo
 
     const orders = readPayments();
     const existingByPiId = orders.find((o) => o.piPaymentId === piPaymentId);
-    if (existingByPiId && existingByPiId.userUid !== verifiedUser.uid) {
+    if (existingByPiId && verifiedUser && existingByPiId.userUid !== verifiedUser.uid) {
       sendJson(res, 403, { error: 'Payment belongs to another Pioneer.' });
       return;
     }
 
     const piPayment = await fetchPiPaymentById(piPaymentId, apiKey);
-    const validation = validatePiChallengePayment(piPayment, verifiedUser.uid);
+    const validation = validatePiChallengePayment(piPayment, verifiedUser?.uid);
     if (validation.ok === false) {
       sendJson(res, validation.status, { error: validation.error });
       return;
@@ -886,15 +892,17 @@ export async function handleResumePayment(req: IncomingMessage, res: ServerRespo
           Authorization: `Key ${apiKey}`,
           'Content-Type': 'application/json',
         },
+        body: JSON.stringify({}),
       });
       if (!approveRes.ok) {
         const errMsg = await extractPiErrorMessage(approveRes, 'Pi resume approve failed');
-        sendJson(res, approveRes.status, { error: errMsg });
+        sendJson(res, 502, { error: `Pi resume approve failed (${approveRes.status}): ${errMsg}` });
         return;
       }
       approved = true;
     }
 
+    const ownerUid = verifiedUser?.uid || piPayment.user_uid || 'pi-platform-user';
     const effectiveTxid = submittedTxid || piPayment.transaction?.txid || '';
     let completed = Boolean(piPayment.status?.developer_completed);
     let granted = false;
@@ -910,7 +918,7 @@ export async function handleResumePayment(req: IncomingMessage, res: ServerRespo
         targetOrder = {
           paymentId: crypto.randomUUID(),
           piPaymentId,
-          userUid: verifiedUser.uid,
+          userUid: ownerUid,
           product: CHALLENGE_PRODUCT_ID,
           amount: CHALLENGE_OFFER.amount,
           memo: CHALLENGE_OFFER.memo,
@@ -936,7 +944,7 @@ export async function handleResumePayment(req: IncomingMessage, res: ServerRespo
         });
         if (!compRes.ok) {
           const errMsg = await extractPiErrorMessage(compRes, 'Pi resume complete failed');
-          sendJson(res, compRes.status, { error: errMsg });
+          sendJson(res, 502, { error: `Pi resume complete failed (${compRes.status}): ${errMsg}` });
           return;
         }
         const compData = (await compRes.json()) as PiPlatformPayment;

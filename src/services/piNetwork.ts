@@ -2,6 +2,9 @@ import { createGameplayHash, createNonce } from './integrity';
 import type { GameId, LeaderboardEntry, PiUser, RunRecord } from '../types/game';
 
 const VERCEL_BACKEND_ORIGIN = 'https://arcade-rho-two.vercel.app';
+const PI_APPROVE_URL = `${VERCEL_BACKEND_ORIGIN}/api/pi/payments/approve`;
+const PI_COMPLETE_URL = `${VERCEL_BACKEND_ORIGIN}/api/pi/payments/complete`;
+const PI_RESUME_URL = `${VERCEL_BACKEND_ORIGIN}/api/pi/resume`;
 const PINET_APP_URL = 'https://apppiarcadegamin2281.pinet.com';
 const APP_STUDIO_LOGIN_URL =
   'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
@@ -70,7 +73,6 @@ let paymentsScopeGranted = false;
 // Session tokens & verified identity live strictly in memory (never localStorage/sessionStorage)
 let inMemoryAppStudioToken: string | null = null;
 let inMemoryBackendSessionToken: string | null = null;
-let inMemoryAccessToken: string | null = null;
 let inMemoryVerifiedUser: { uid: string; username: string } | null = null;
 
 let challengeRecoveredHandler: (() => void) | null = null;
@@ -90,7 +92,6 @@ export function getVerifiedPiUser(): { uid: string; username: string } | null {
 export function clearPiSessionMemory(): void {
   inMemoryAppStudioToken = null;
   inMemoryBackendSessionToken = null;
-  inMemoryAccessToken = null;
   inMemoryVerifiedUser = null;
   paymentsScopeGranted = false;
   if (typeof window !== 'undefined') {
@@ -144,47 +145,9 @@ export function initPiSdkOnce(): boolean {
   }
 }
 
-function clearIncompletePaymentInBackground(payment: PiIncompletePayment): void {
-  const paymentId = payment?.identifier;
-  if (!paymentId) return;
-  if (payment.status?.cancelled || payment.status?.user_cancelled || payment.status?.developer_completed) {
-    return;
-  }
-
-  const txid = payment.transaction?.txid;
-  const endpoint = txid ? '/api/payments/complete' : '/api/payments/approve';
-  const body = txid ? { paymentId, txid } : { paymentId };
-
-  void fetch(getPiApiUrl(endpoint), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(inMemoryBackendSessionToken
-        ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
-        : {}),
-    },
-    body: JSON.stringify(body),
-  })
-    .then(async (res) => {
-      if (!res.ok) return;
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('application/json')) return;
-      const data = (await res.json().catch(() => ({}))) as {
-        granted?: boolean;
-        product?: string;
-      };
-      if (data.granted && data.product === CHALLENGE_PRODUCT_ID && challengeRecoveredHandler) {
-        challengeRecoveredHandler();
-      }
-    })
-    .catch((err) => {
-      console.warn('[PiAuth] Background incomplete payment handler error:', err);
-    });
-}
-
 /**
  * Strictly SYNC, NON-BLOCKING handler for Pi.authenticate.
- * Never awaits, never throws, returns immediately while clearing stuck payments in background.
+ * Never awaits, never fetches, never throws — returns immediately so Pi.authenticate resolves cleanly.
  */
 function onIncompletePaymentFound(p: unknown): void {
   try {
@@ -192,9 +155,6 @@ function onIncompletePaymentFound(p: unknown): void {
     const win = window as PiSDKWindow;
     win.__pendingPayment = payment && payment.identifier ? payment.identifier : null;
     win.__pendingPaymentTxid = payment?.transaction?.txid ?? null;
-    if (payment?.identifier) {
-      clearIncompletePaymentInBackground(payment);
-    }
   } catch {
     // Never throw inside Pi SDK callback
   }
@@ -202,7 +162,7 @@ function onIncompletePaymentFound(p: unknown): void {
 
 async function exchangeBackendSession(accessToken: string): Promise<string | null> {
   try {
-    const res = await fetch(getPiApiUrl('/api/pi/auth/login'), {
+    const res = await fetch(`${VERCEL_BACKEND_ORIGIN}/api/pi/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accessToken }),
@@ -221,9 +181,7 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
   if (!paymentId) return;
   const win = window as PiSDKWindow;
   try {
-    const endpoint = txid ? '/api/payments/complete' : '/api/payments/approve';
-    const body = txid ? { paymentId, txid } : { paymentId };
-    const res = await fetch(getPiApiUrl(endpoint), {
+    const res = await fetch(PI_RESUME_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -231,7 +189,7 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
           ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
           : {}),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(txid ? { paymentId, txid } : { paymentId }),
     });
     if (!res.ok) return;
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -317,7 +275,6 @@ export async function signInWithPi(onStatus?: (msg: string) => void): Promise<Pi
 
     const cleanAccessToken = auth.accessToken.trim();
     paymentsScopeGranted = true;
-    inMemoryAccessToken = cleanAccessToken;
 
     onStatus?.('Verifying with App Studio...');
     const appStudioRes = await fetch(APP_STUDIO_LOGIN_URL, {
@@ -399,10 +356,13 @@ export async function logoutPiSession(): Promise<void> {
 /**
  * Payment Popup 2 — Metro Runner 3D Challenge (0.1 Testnet π):
  * - Calls Pi.createPayment SYNCHRONOUSLY inside button tap (no prior await!).
- * - onReadyForServerApproval calls POST /api/payments/approve.
- * - onReadyForServerCompletion calls POST /api/payments/complete and unlocks ONLY when completed === true.
+ * - onReadyForServerApproval calls absolute https://arcade-rho-two.vercel.app/api/pi/payments/approve.
+ * - onReadyForServerCompletion calls absolute https://arcade-rho-two.vercel.app/api/pi/payments/complete
+ *   and resolves ONLY when completed === true. Throws/rejects on any approval or completion failure.
  */
-export function payMetroRunnerChallenge(): Promise<{
+export function payMetroRunnerChallenge(
+  onStatus?: (msg: string) => void,
+): Promise<{
   paymentId: string;
   txid: string;
   completed: boolean;
@@ -437,11 +397,9 @@ export function payMetroRunnerChallenge(): Promise<{
       },
       {
         onReadyForServerApproval: async (paymentId: string) => {
+          onStatus?.(`Approving payment ${paymentId}...`);
           try {
-            if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
-              inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
-            }
-            const res = await fetch(getPiApiUrl('/api/payments/approve'), {
+            const r = await fetch(PI_APPROVE_URL, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -451,20 +409,46 @@ export function payMetroRunnerChallenge(): Promise<{
               },
               body: JSON.stringify({ paymentId }),
             });
-            if (!res.ok) {
-              const errBody = await res.json().catch(() => ({}));
-              console.warn('approve backend returned HTTP', res.status, errBody);
+            const ct = (r.headers.get('content-type') || '').toLowerCase();
+            if (!ct.includes('application/json')) {
+              console.log('APPROVE RESULT', r.status, 'non-JSON');
+              const err = new Error(`Approve failed: HTTP ${r.status}`);
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+              throw err;
             }
-          } catch (e) {
-            console.log('approve backend missing', e);
+            const o = (await r.json().catch(() => ({}))) as {
+              ok?: boolean;
+              approved?: boolean;
+              error?: string;
+            };
+            console.log('APPROVE RESULT', r.status, o);
+            if (!r.ok || !o.approved) {
+              const err = new Error(`Approve failed: ${o.error || r.status}`);
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+              throw err;
+            }
+            onStatus?.('Approved, waiting for wallet...');
+          } catch (err) {
+            const approveErr =
+              err instanceof Error ? err : new Error(`Approve failed: ${String(err)}`);
+            console.error('APPROVE ERROR:', approveErr);
+            if (!settled) {
+              settled = true;
+              reject(approveErr);
+            }
+            throw approveErr;
           }
         },
         onReadyForServerCompletion: async (paymentId: string, txid: string) => {
+          onStatus?.(`Completing ${paymentId} tx ${txid}`);
           try {
-            if (!inMemoryBackendSessionToken && inMemoryAccessToken) {
-              inMemoryBackendSessionToken = await exchangeBackendSession(inMemoryAccessToken);
-            }
-            const r = await fetch(getPiApiUrl('/api/payments/complete'), {
+            const r = await fetch(PI_COMPLETE_URL, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -476,39 +460,45 @@ export function payMetroRunnerChallenge(): Promise<{
             });
             const ct = (r.headers.get('content-type') || '').toLowerCase();
             if (!ct.includes('application/json')) {
+              console.log('COMPLETE RESULT', r.status, 'non-JSON');
+              const err = new Error(`Complete failed: HTTP ${r.status}`);
               if (!settled) {
                 settled = true;
-                reject(new Error('Payment sent, backend must verify - check Blockexplorer'));
+                reject(err);
               }
-              return;
+              throw err;
             }
             const o = (await r.json().catch(() => ({}))) as {
               completed?: boolean;
               error?: string;
             };
-            if (r.ok && o.completed) {
+            console.log('COMPLETE RESULT', r.status, o);
+            if (!r.ok || !o.completed) {
+              const err = new Error(`Complete failed: ${o.error || r.status}`);
               if (!settled) {
                 settled = true;
-                resolve({ paymentId, txid, completed: true });
+                reject(err);
               }
-            } else {
-              if (!settled) {
-                settled = true;
-                reject(
-                  new Error(o.error || 'Payment sent, backend must verify - check Blockexplorer'),
-                );
-              }
+              throw err;
             }
-          } catch {
             if (!settled) {
               settled = true;
-              reject(new Error('Payment sent, backend must verify - check Blockexplorer'));
+              resolve({ paymentId, txid, completed: true });
             }
+          } catch (err) {
+            const completeErr =
+              err instanceof Error ? err : new Error(`Complete failed: ${String(err)}`);
+            console.error('COMPLETE ERROR:', completeErr);
+            if (!settled) {
+              settled = true;
+              reject(completeErr);
+            }
+            throw completeErr;
           }
         },
         onCancel: (paymentId: string) => {
           if (inMemoryBackendSessionToken) {
-            void fetch(getPiApiUrl('/api/pi/cancel'), {
+            void fetch(`${VERCEL_BACKEND_ORIGIN}/api/pi/cancel`, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',

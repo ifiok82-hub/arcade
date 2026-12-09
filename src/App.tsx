@@ -311,7 +311,7 @@ export default function App() {
 
     setBusyTournamentGame(gameId);
     try {
-      await payMetroRunnerChallenge();
+      await payMetroRunnerChallenge((statusMsg) => showToast(statusMsg));
       const todayKey = getTodayTournamentKey();
       soundSynth.playUnlock();
       updateSave((prev) => ({
@@ -324,7 +324,7 @@ export default function App() {
           message: 'Completed verified 0.1 Testnet π payment for Metro Runner 3D Challenge.',
         }),
       }));
-      showToast('Metro Runner 3D Challenge unlocked! (0.1 Testnet π)');
+      showToast('Payment verified, Challenge unlocked');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Payment cancelled');
     } finally {
