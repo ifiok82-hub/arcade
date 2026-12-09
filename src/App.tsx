@@ -42,6 +42,7 @@ import {
   PiNotRealBrowserError,
   detectPiBrowser,
   getVerifiedPiUser,
+  initPiOnPageLoad,
   isPiSdkLoaded,
   logoutPiSession,
   payMetroRunnerChallenge,
@@ -82,7 +83,7 @@ export default function App() {
   const [inGameStoreFor, setInGameStoreFor] = useState<GameId | null>(null);
   const [busyTournamentGame, setBusyTournamentGame] = useState<GameId | null>(null);
 
-  // Pi SDK & Auth states: strictly verified in memory, tap-only Pi.init + Pi.authenticate (never on load)
+  // Pi SDK & Auth states: Pi.init once on page load, tap-only synchronous Pi.authenticate
   const [piSdkStatus, setPiSdkStatus] = useState<'checking' | 'ready' | 'missing'>('checking');
   const [piSessionVerified, setPiSessionVerified] = useState<boolean>(() => Boolean(getVerifiedPiUser()));
   const [piAuthStatus, setPiAuthStatus] = useState<PiAuthStatus>('idle');
@@ -102,8 +103,10 @@ export default function App() {
     const detected = detectPiBrowser();
     console.log('[PiAuth] Retry SDK check:', detected);
     if (detected.hasWindowPi) {
+      await initPiOnPageLoad();
       setPiSdkStatus('ready');
       setPiAuthError(null);
+      setPiAuthInfo('Ready - Tap Sign in with Pi');
       return;
     }
     setPiSdkStatus('missing');
@@ -135,13 +138,17 @@ export default function App() {
       showToast('Resumed Metro Runner 3D Challenge (0.1 Testnet π)!');
     });
 
-    // Only detect window.Pi on mount — NEVER call Pi.init or Pi.authenticate on load
+    // Call Pi.init({ version: "2.0", sandbox: true }) ONCE on page load — NEVER call Pi.authenticate on load
     let cancelled = false;
-    const detectSdkOnly = async () => {
+    const initSdkOnLoad = async () => {
       for (let i = 0; i < 15; i++) {
         if (cancelled) return;
         if (isPiSdkLoaded()) {
-          setPiSdkStatus('ready');
+          await initPiOnPageLoad();
+          if (!cancelled) {
+            setPiSdkStatus('ready');
+            setPiAuthInfo('Ready - Tap Sign in with Pi');
+          }
           return;
         }
         await new Promise((r) => setTimeout(r, 150));
@@ -150,7 +157,7 @@ export default function App() {
         setPiSdkStatus('missing');
       }
     };
-    void detectSdkOnly();
+    void initSdkOnLoad();
 
     void readFromIDB().then((idbData) => {
       if (idbData && idbData.totalRuns > saveRef.current.totalRuns) {
@@ -236,12 +243,13 @@ export default function App() {
   const handlePiLogin = () => {
     if (piAuthStatus === 'signing_in') return Promise.resolve();
 
+    // Call signInWithPi FIRST so Pi.authenticate runs synchronously inside click stack before any React state update
+    const authPromise = signInWithPi();
     setPiAuthStatus('signing_in');
     setPiAuthError(null);
-    setPiAuthInfo('Waiting for Pi popup - approve in Pi Browser...');
+    setPiAuthInfo('Waiting for Pi popup...');
 
-    // Invoke signInWithPi inside click handler (hard-gates on real PiBrowser UA first, then Pi.init + Pi.authenticate)
-    return signInWithPi((statusMsg) => setPiAuthInfo(statusMsg))
+    return authPromise
       .then((user) => {
         setPiSdkStatus('ready');
         setPiSessionVerified(true);
@@ -270,51 +278,56 @@ export default function App() {
       });
   };
 
-  const handleEnterTournament = async (gameId: GameId) => {
+  const handleEnterTournament = (gameId: GameId): Promise<void> => {
     if (hasActiveTournamentPass(save, gameId)) {
       soundSynth.playClick();
       setActiveGame(gameId);
-      return;
+      return Promise.resolve();
     }
     if (gameId !== 'metro_runner') {
       showToast('0.1 Testnet π Challenge is active exclusively for Metro Runner 3D.');
-      return;
+      return Promise.resolve();
     }
     if (!isOnline) {
       showToast('Reconnect online inside Pi Browser to enter Metro Runner 3D Challenge.');
-      return;
+      return Promise.resolve();
     }
     if (piSdkStatus === 'missing') {
       showToast('Pi SDK not loaded. Open in Pi Browser');
-      return;
+      return Promise.resolve();
     }
     const verified = getVerifiedPiUser();
     if (!piSessionVerified || !verified) {
       showToast('Sign in first');
-      return;
+      return Promise.resolve();
     }
 
+    // Call payMetroRunnerChallenge SYNCHRONOUSLY before updating busy state
+    const payPromise = payMetroRunnerChallenge((statusMsg) => showToast(statusMsg));
     setBusyTournamentGame(gameId);
-    try {
-      await payMetroRunnerChallenge((statusMsg) => showToast(statusMsg));
-      const todayKey = getTodayTournamentKey();
-      soundSynth.playUnlock();
-      updateSave((prev) => ({
-        ...prev,
-        piUser: { uid: verified.uid, username: verified.username, mode: 'pi' },
-        enteredTournaments: { ...prev.enteredTournaments, metro_runner: todayKey },
-        securityLogs: appendSecurityAudit(prev.securityLogs, {
-          category: 'payment',
-          status: 'verified',
-          message: 'Completed verified 0.1 Testnet π payment for Metro Runner 3D Challenge.',
-        }),
-      }));
-      showToast('Payment verified, Challenge unlocked');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Payment cancelled');
-    } finally {
-      setBusyTournamentGame(null);
-    }
+
+    return payPromise
+      .then(() => {
+        const todayKey = getTodayTournamentKey();
+        soundSynth.playUnlock();
+        updateSave((prev) => ({
+          ...prev,
+          piUser: { uid: verified.uid, username: verified.username, mode: 'pi' },
+          enteredTournaments: { ...prev.enteredTournaments, metro_runner: todayKey },
+          securityLogs: appendSecurityAudit(prev.securityLogs, {
+            category: 'payment',
+            status: 'verified',
+            message: 'Completed verified 0.1 Testnet π payment for Metro Runner 3D Challenge.',
+          }),
+        }));
+        showToast('Payment verified, Challenge unlocked');
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : 'Payment cancelled');
+      })
+      .finally(() => {
+        setBusyTournamentGame(null);
+      });
   };
 
   // Shop Actions

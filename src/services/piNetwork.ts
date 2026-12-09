@@ -55,7 +55,7 @@ interface PiSDKWindow extends Window {
   __pendingPayment?: string | null;
   __pendingPaymentTxid?: string | null;
   Pi?: {
-    init: (config: { version: string }) => Promise<void> | void;
+    init: (config: { version: string; sandbox?: boolean }) => Promise<void> | void;
     authenticate: (
       scopes: string[],
       onIncompletePaymentFound?: (payment: unknown) => void,
@@ -124,19 +124,24 @@ export function isPiSdkLoaded(): boolean {
 }
 
 /**
- * Calls Pi.init({ version: "2.0" }) EXACTLY ONCE inside a user tap handler,
- * guarded by window.__piDone. Does NOT pass sandbox (auto-detected by Pi SDK).
+ * Initializes Pi SDK ONCE ON PAGE LOAD ONLY:
+ * await Pi.init({ version: "2.0", sandbox: true }) guarded by window.__piDone.
+ * NEVER called inside tap handlers so Pi.authenticate / Pi.createPayment keep the live user gesture.
  */
-async function ensurePiInitOnce(): Promise<void> {
-  if (typeof window === 'undefined') return;
+export async function initPiOnPageLoad(): Promise<'ready' | 'missing'> {
+  if (typeof window === 'undefined') return 'missing';
   const win = window as PiSDKWindow;
-  if (win.__piDone) return;
-  if (!win.Pi) {
-    throw new Error('Pi SDK missing');
-  }
-  await win.Pi.init({ version: '2.0' });
+  if (!win.Pi) return 'missing';
+  if (win.__piDone) return 'ready';
   win.__piDone = true;
-  console.log('[PiAuth] Pi.init({ version: "2.0" }) completed once');
+  try {
+    await win.Pi.init({ version: '2.0', sandbox: true });
+    console.log('[PiAuth] Pi.init({ version: "2.0", sandbox: true }) completed on page load');
+  } catch (err) {
+    win.__piDone = false;
+    console.error('[PiAuth] Pi.init on page load failed:', err);
+  }
+  return 'ready';
 }
 
 /**
@@ -210,118 +215,125 @@ function buildDiagnosticsSuffix(): string {
 
 /**
  * Tap-only Pi Sign-In (Popup 1):
- * 1) Hard-gates on real Pi Browser (/PiBrowser/i.test(UA)).
- * 2) Calls Pi.init({ version: "2.0" }) once inside tap handler (no sandbox param).
- * 3) Calls Pi.authenticate(['username', 'payments'], onIncompletePaymentFound) with 10s timeout.
- * 4) Verifies accessToken via App Studio login endpoint; stores sessionToken in memory only.
- * 5) Resumes any incomplete payment AFTER auth succeeds in a separate non-blocking try/catch.
+ * - Calls Pi.authenticate(['username', 'payments'], onIncompletePaymentFound) SYNCHRONOUSLY
+ *   as the FIRST SDK call in the tap handler with NO await, NO fetch, NO setTimeout, NO Pi.init before it.
+ * - Exchanges accessToken with App Studio AFTER Pi.authenticate resolves.
+ * - Resumes any pending payment AFTER auth succeeds in a separate non-blocking try/catch.
  */
-export async function signInWithPi(onStatus?: (msg: string) => void): Promise<PiUser> {
+export function signInWithPi(): Promise<PiUser> {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-  const isRealPiBrowser = /PiBrowser/i.test(ua);
-  if (!isRealPiBrowser) {
-    throw new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE);
+  if (!/PiBrowser/i.test(ua)) {
+    return Promise.reject(new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE));
   }
 
   const win = window as PiSDKWindow;
   if (win.__authBusy) {
-    throw new Error('Sign-in is already waiting for Pi popup.');
+    return Promise.reject(new Error('Sign-in is already waiting for Pi popup.'));
   }
 
   if (!navigator.onLine) {
-    throw new Error('Offline mode active. Reconnect inside Pi Browser to sign in with Pi.');
+    return Promise.reject(
+      new Error('Offline mode active. Reconnect inside Pi Browser to sign in with Pi.'),
+    );
   }
 
   if (!win.Pi) {
-    throw new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`);
+    return Promise.reject(new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`));
   }
 
   win.__authBusy = true;
-  onStatus?.('Waiting for Pi popup - approve in Pi Browser...');
+
+  // CRITICAL: Invoke Pi.authenticate SYNCHRONOUSLY with ZERO prior await / fetch / setTimeout / Pi.init
+  let rawAuthPromise: Promise<{ accessToken: string; user?: { uid?: string; username?: string } }>;
+  try {
+    rawAuthPromise = win.Pi.authenticate(['username', 'payments'], onIncompletePaymentFound);
+  } catch (syncErr) {
+    win.__authBusy = false;
+    const msg = syncErr instanceof Error ? syncErr.message : String(syncErr);
+    return Promise.reject(new Error(`Sign-in failed: ${msg}. ${buildDiagnosticsSuffix()}`));
+  }
 
   let timer: number | undefined;
-  try {
-    await ensurePiInitOnce();
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      win.__authBusy = false;
+      reject(new Error(`Pi sign-in timed out after 10s. ${buildDiagnosticsSuffix()}`));
+    }, PI_AUTH_TIMEOUT_MS);
+  });
 
-    const authPromise = win.Pi.authenticate(['username', 'payments'], onIncompletePaymentFound);
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = window.setTimeout(() => {
-        win.__authBusy = false;
-        reject(new Error(`Pi sign-in timed out after 10s. ${buildDiagnosticsSuffix()}`));
-      }, PI_AUTH_TIMEOUT_MS);
-    });
+  return Promise.race([rawAuthPromise, timeoutPromise])
+    .then(async (auth) => {
+      if (timer !== undefined) window.clearTimeout(timer);
 
-    const auth = await Promise.race([authPromise, timeoutPromise]);
-    if (timer !== undefined) window.clearTimeout(timer);
-
-    if (!auth || typeof auth.accessToken !== 'string' || !auth.accessToken.trim()) {
-      throw new Error('No accessToken');
-    }
-
-    const cleanAccessToken = auth.accessToken.trim();
-    paymentsScopeGranted = true;
-
-    onStatus?.('Verifying with App Studio...');
-    const appStudioRes = await fetch(APP_STUDIO_LOGIN_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accessToken: cleanAccessToken }),
-    });
-
-    if (!appStudioRes.ok) {
-      throw new Error(`App Studio login failed: ${appStudioRes.status}`);
-    }
-
-    const appStudioData = (await appStudioRes.json().catch(() => null)) as {
-      sessionToken?: string;
-      user?: { uid?: string; username?: string };
-    } | null;
-
-    if (
-      !appStudioData ||
-      !appStudioData.sessionToken ||
-      !appStudioData.user?.uid ||
-      !appStudioData.user?.username
-    ) {
-      throw new Error('Invalid App Studio response');
-    }
-
-    inMemoryAppStudioToken = appStudioData.sessionToken;
-    inMemoryVerifiedUser = {
-      uid: appStudioData.user.uid.trim(),
-      username: appStudioData.user.username.trim().replace(/^@/, ''),
-    };
-
-    inMemoryBackendSessionToken = await exchangeBackendSession(cleanAccessToken);
-
-    if (win.__pendingPayment) {
-      try {
-        void resumePayment(win.__pendingPayment, win.__pendingPaymentTxid).catch(() => {});
-      } catch {
-        // Never block login on pending resume
+      if (!auth || typeof auth.accessToken !== 'string' || !auth.accessToken.trim()) {
+        throw new Error('No accessToken');
       }
-    }
 
-    return {
-      uid: inMemoryVerifiedUser.uid,
-      username: inMemoryVerifiedUser.username,
-      mode: 'pi',
-    };
-  } catch (err) {
-    if (timer !== undefined) window.clearTimeout(timer);
-    const e = err as { message?: string; code?: string | number } | null;
-    const msg = e?.message || String(err);
-    const code = e?.code ?? 'none';
-    console.error('PI AUTH ERROR:', msg, err);
+      const cleanAccessToken = auth.accessToken.trim();
+      paymentsScopeGranted = true;
 
-    if (msg.includes('Pi exists:') || msg.includes('Offline mode active.')) {
-      throw new Error(msg);
-    }
-    throw new Error(`Sign-in failed: ${msg} (code: ${code}). ${buildDiagnosticsSuffix()}`);
-  } finally {
-    if (timer !== undefined) window.clearTimeout(timer);
-    win.__authBusy = false;
-  }
+      const appStudioRes = await fetch(APP_STUDIO_LOGIN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: cleanAccessToken }),
+      });
+
+      if (!appStudioRes.ok) {
+        throw new Error(`App Studio login failed: ${appStudioRes.status}`);
+      }
+
+      const appStudioData = (await appStudioRes.json().catch(() => null)) as {
+        sessionToken?: string;
+        user?: { uid?: string; username?: string };
+      } | null;
+
+      if (
+        !appStudioData ||
+        !appStudioData.sessionToken ||
+        !appStudioData.user?.uid ||
+        !appStudioData.user?.username
+      ) {
+        throw new Error('Invalid App Studio response');
+      }
+
+      inMemoryAppStudioToken = appStudioData.sessionToken;
+      inMemoryVerifiedUser = {
+        uid: appStudioData.user.uid.trim(),
+        username: appStudioData.user.username.trim().replace(/^@/, ''),
+      };
+
+      inMemoryBackendSessionToken = await exchangeBackendSession(cleanAccessToken);
+
+      if (win.__pendingPayment) {
+        try {
+          void resumePayment(win.__pendingPayment, win.__pendingPaymentTxid).catch(() => {});
+        } catch {
+          // Never block login on pending resume
+        }
+      }
+
+      return {
+        uid: inMemoryVerifiedUser.uid,
+        username: inMemoryVerifiedUser.username,
+        mode: 'pi' as const,
+      };
+    })
+    .catch((err) => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      const e = err as { message?: string; code?: string | number } | null;
+      const msg = e?.message || String(err);
+      const code = e?.code ?? 'none';
+      console.error('PI AUTH ERROR:', msg, err);
+
+      if (msg.includes('Pi exists:') || msg.includes('Offline mode active.')) {
+        throw new Error(msg);
+      }
+      throw new Error(`Sign-in failed: ${msg} (code: ${code}). ${buildDiagnosticsSuffix()}`);
+    })
+    .finally(() => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      win.__authBusy = false;
+    });
 }
 
 export async function logoutPiSession(): Promise<void> {
@@ -340,12 +352,11 @@ export async function logoutPiSession(): Promise<void> {
 
 /**
  * Payment Popup 2 — Metro Runner 3D Challenge (0.1 Testnet π):
- * - Checks sessionToken + real Pi Browser first.
- * - Ensures Pi.init({ version: "2.0" }) once, then calls Pi.createPayment directly on tap.
+ * - Non-async so Pi.createPayment runs SYNCHRONOUSLY inside button tap (zero prior await!).
  * - onReadyForServerApproval calls absolute https://arcade-rho-two.vercel.app/api/pi/payments/approve.
  * - onReadyForServerCompletion calls absolute https://arcade-rho-two.vercel.app/api/pi/payments/complete.
  */
-export async function payMetroRunnerChallenge(
+export function payMetroRunnerChallenge(
   onStatus?: (msg: string) => void,
 ): Promise<{
   paymentId: string;
@@ -353,164 +364,171 @@ export async function payMetroRunnerChallenge(
   completed: boolean;
 }> {
   if (!inMemoryAppStudioToken || !inMemoryVerifiedUser || !paymentsScopeGranted) {
-    throw new Error('Sign in first');
+    return Promise.reject(new Error('Sign in first'));
   }
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
   if (!/PiBrowser/i.test(ua)) {
-    throw new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE);
+    return Promise.reject(new PiNotRealBrowserError(NOT_REAL_PI_BROWSER_MESSAGE));
   }
   if (!navigator.onLine) {
-    throw new Error('Internet connection required for 0.1 Testnet π Challenge.');
+    return Promise.reject(new Error('Internet connection required for 0.1 Testnet π Challenge.'));
   }
   const win = window as PiSDKWindow;
   if (!win.Pi) {
-    throw new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`);
+    return Promise.reject(new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`));
   }
-
-  await ensurePiInitOnce();
 
   return new Promise((resolve, reject) => {
     let settled = false;
 
-    void win.Pi!.createPayment(
-      {
-        amount: 0.1,
-        memo: 'Metro Runner 3D Challenge',
-        metadata: {
-          product: CHALLENGE_PRODUCT_ID,
-          game: 'Metro Runner 3D',
-          type: 'challenge',
+    try {
+      void win.Pi!.createPayment(
+        {
+          amount: 0.1,
+          memo: 'Metro Runner 3D Challenge',
+          metadata: {
+            product: CHALLENGE_PRODUCT_ID,
+            game: 'Metro Runner 3D',
+            type: 'challenge',
+          },
         },
-      },
-      {
-        onReadyForServerApproval: async (paymentId: string) => {
-          onStatus?.(`Approving ${paymentId}...`);
-          try {
-            const r = await fetch(PI_APPROVE_URL, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(inMemoryBackendSessionToken
-                  ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
-                  : {}),
-              },
-              body: JSON.stringify({ paymentId }),
-            });
-            const ct = (r.headers.get('content-type') || '').toLowerCase();
-            if (!ct.includes('application/json')) {
-              console.log('APPROVE', r.status, 'non-JSON');
-              const err = new Error(`Approve failed: ${r.status}`);
+        {
+          onReadyForServerApproval: async (paymentId: string) => {
+            onStatus?.(`Approving ${paymentId}...`);
+            try {
+              const r = await fetch(PI_APPROVE_URL, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(inMemoryBackendSessionToken
+                    ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
+                    : {}),
+                },
+                body: JSON.stringify({ paymentId }),
+              });
+              const ct = (r.headers.get('content-type') || '').toLowerCase();
+              if (!ct.includes('application/json')) {
+                console.log('APPROVE', r.status, 'non-JSON');
+                const err = new Error(`Approve failed: ${r.status}`);
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+                throw err;
+              }
+              const o = (await r.json().catch(() => ({}))) as {
+                ok?: boolean;
+                approved?: boolean;
+                error?: string;
+              };
+              console.log('APPROVE', r.status, o);
+              if (!r.ok || !o.approved) {
+                const err = new Error(`Approve failed: ${o.error || r.status}`);
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+                throw err;
+              }
+              onStatus?.('Approved, waiting for wallet...');
+            } catch (err) {
+              const approveErr =
+                err instanceof Error ? err : new Error(`Approve failed: ${String(err)}`);
+              console.error('APPROVE ERROR:', approveErr);
               if (!settled) {
                 settled = true;
-                reject(err);
+                reject(approveErr);
               }
-              throw err;
+              throw approveErr;
             }
-            const o = (await r.json().catch(() => ({}))) as {
-              ok?: boolean;
-              approved?: boolean;
-              error?: string;
-            };
-            console.log('APPROVE', r.status, o);
-            if (!r.ok || !o.approved) {
-              const err = new Error(`Approve failed: ${o.error || r.status}`);
+          },
+          onReadyForServerCompletion: async (paymentId: string, txid: string) => {
+            try {
+              const r = await fetch(PI_COMPLETE_URL, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(inMemoryBackendSessionToken
+                    ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
+                    : {}),
+                },
+                body: JSON.stringify({ paymentId, txid }),
+              });
+              const ct = (r.headers.get('content-type') || '').toLowerCase();
+              if (!ct.includes('application/json')) {
+                console.log('COMPLETE', r.status, 'non-JSON');
+                const err = new Error(`Complete failed: ${r.status}`);
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+                throw err;
+              }
+              const o = (await r.json().catch(() => ({}))) as {
+                completed?: boolean;
+                error?: string;
+              };
+              console.log('COMPLETE', r.status, o);
+              if (!r.ok || !o.completed) {
+                const err = new Error(`Complete failed: ${o.error || r.status}`);
+                if (!settled) {
+                  settled = true;
+                  reject(err);
+                }
+                throw err;
+              }
               if (!settled) {
                 settled = true;
-                reject(err);
+                resolve({ paymentId, txid, completed: true });
               }
-              throw err;
+            } catch (err) {
+              const completeErr =
+                err instanceof Error ? err : new Error(`Complete failed: ${String(err)}`);
+              console.error('COMPLETE ERROR:', completeErr);
+              if (!settled) {
+                settled = true;
+                reject(completeErr);
+              }
+              throw completeErr;
             }
-            onStatus?.('Approved, waiting for wallet...');
-          } catch (err) {
-            const approveErr =
-              err instanceof Error ? err : new Error(`Approve failed: ${String(err)}`);
-            console.error('APPROVE ERROR:', approveErr);
+          },
+          onCancel: (paymentId: string) => {
+            if (inMemoryBackendSessionToken) {
+              void fetch(`${VERCEL_APP_URL}/api/pi/cancel`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${inMemoryBackendSessionToken}`,
+                },
+                body: JSON.stringify({ paymentId }),
+                keepalive: true,
+              }).catch(() => {});
+            }
             if (!settled) {
               settled = true;
-              reject(approveErr);
+              reject(new Error('Payment cancelled'));
             }
-            throw approveErr;
-          }
-        },
-        onReadyForServerCompletion: async (paymentId: string, txid: string) => {
-          try {
-            const r = await fetch(PI_COMPLETE_URL, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(inMemoryBackendSessionToken
-                  ? { Authorization: `Bearer ${inMemoryBackendSessionToken}` }
-                  : {}),
-              },
-              body: JSON.stringify({ paymentId, txid }),
-            });
-            const ct = (r.headers.get('content-type') || '').toLowerCase();
-            if (!ct.includes('application/json')) {
-              console.log('COMPLETE', r.status, 'non-JSON');
-              const err = new Error(`Complete failed: ${r.status}`);
-              if (!settled) {
-                settled = true;
-                reject(err);
-              }
-              throw err;
-            }
-            const o = (await r.json().catch(() => ({}))) as {
-              completed?: boolean;
-              error?: string;
-            };
-            console.log('COMPLETE', r.status, o);
-            if (!r.ok || !o.completed) {
-              const err = new Error(`Complete failed: ${o.error || r.status}`);
-              if (!settled) {
-                settled = true;
-                reject(err);
-              }
-              throw err;
+          },
+          onError: (error: Error, payment?: unknown) => {
+            const incomplete = payment as PiIncompletePayment | undefined;
+            if (incomplete?.identifier) {
+              void resumePayment(incomplete.identifier, incomplete.transaction?.txid).catch(
+                () => {},
+              );
             }
             if (!settled) {
               settled = true;
-              resolve({ paymentId, txid, completed: true });
+              reject(new Error(`Payment error: ${error?.message || String(error)}`));
             }
-          } catch (err) {
-            const completeErr =
-              err instanceof Error ? err : new Error(`Complete failed: ${String(err)}`);
-            console.error('COMPLETE ERROR:', completeErr);
-            if (!settled) {
-              settled = true;
-              reject(completeErr);
-            }
-            throw completeErr;
-          }
+          },
         },
-        onCancel: (paymentId: string) => {
-          if (inMemoryBackendSessionToken) {
-            void fetch(`${VERCEL_APP_URL}/api/pi/cancel`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${inMemoryBackendSessionToken}`,
-              },
-              body: JSON.stringify({ paymentId }),
-              keepalive: true,
-            }).catch(() => {});
-          }
-          if (!settled) {
-            settled = true;
-            reject(new Error('Payment cancelled'));
-          }
-        },
-        onError: (error: Error, payment?: unknown) => {
-          const incomplete = payment as PiIncompletePayment | undefined;
-          if (incomplete?.identifier) {
-            void resumePayment(incomplete.identifier, incomplete.transaction?.txid).catch(() => {});
-          }
-          if (!settled) {
-            settled = true;
-            reject(new Error(`Payment error: ${error?.message || String(error)}`));
-          }
-        },
-      },
-    );
+      );
+    } catch (syncErr) {
+      if (!settled) {
+        settled = true;
+        reject(syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+      }
+    }
   });
 }
 
