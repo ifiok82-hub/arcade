@@ -104,10 +104,10 @@ export default function App() {
     const detected = detectPiBrowser();
     console.log('[PiAuth] Retry SDK check:', detected);
     if (detected.hasWindowPi) {
-      await initPiOnPageLoad();
-      setPiSdkStatus('ready');
+      const status = await initPiOnPageLoad();
+      setPiSdkStatus(status);
       setPiAuthError(null);
-      setPiAuthInfo('Ready - Tap Sign in with Pi');
+      setPiAuthInfo(status === 'ready' ? 'Ready - Tap Sign in with Pi' : 'Pi SDK missing');
       return;
     }
     setPiSdkStatus('missing');
@@ -145,10 +145,10 @@ export default function App() {
       for (let i = 0; i < 15; i++) {
         if (cancelled) return;
         if (isPiSdkLoaded()) {
-          await initPiOnPageLoad();
+          const status = await initPiOnPageLoad();
           if (!cancelled) {
-            setPiSdkStatus('ready');
-            setPiAuthInfo('Ready - Tap Sign in with Pi');
+            setPiSdkStatus(status);
+            setPiAuthInfo(status === 'ready' ? 'Ready - Tap Sign in with Pi' : 'Pi SDK missing');
           }
           return;
         }

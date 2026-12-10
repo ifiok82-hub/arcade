@@ -16,7 +16,7 @@ export const PWAInstallButton: React.FC = () => {
         className="min-h-[44px] flex items-center gap-1.5 rounded-xl border border-cyan-400/40 bg-[#1B1035]/95 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-[#26164A] transition-colors whitespace-nowrap shrink-0"
       >
         <Download className="w-4 h-4" />
-        <span>Install</span>
+        <span>Install App</span>
       </button>
     );
   }

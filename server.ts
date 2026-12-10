@@ -10,7 +10,6 @@ import {
   handleAuthLogout,
   handleCancelPayment,
   handleCompletePayment,
-  handleCreatePayment,
   handleHealth,
   handleLeaderboard,
   handleResumePayment,
@@ -26,7 +25,7 @@ export function createApiApp(_options?: { includeStaticAndVite?: boolean }) {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.removeHeader('X-Frame-Options');
     const isProd = process.env.NODE_ENV === 'production';
     const scriptSrc = isProd
@@ -38,7 +37,7 @@ export function createApiApp(_options?: { includeStaticAndVite?: boolean }) {
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob:",
-      "connect-src 'self' https://arcade-rho-two.vercel.app https://socialchain.app https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com https://*.minepi.com https://*.pinet.com https://fonts.googleapis.com https://fonts.gstatic.com",
+      "connect-src 'self' https://arcade-rho-two.vercel.app https://socialchain.app https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com https://*.minepi.com https://*.pinet.com https://*.piappengine.com https://fonts.googleapis.com https://fonts.gstatic.com",
       "frame-src 'self' https://*.minepi.com https://*.pinet.com https://develop.pi",
       "frame-ancestors 'self' https://*.pinet.com https://*.minepi.com https://develop.pi",
       "worker-src 'self' blob:",
@@ -46,6 +45,9 @@ export function createApiApp(_options?: { includeStaticAndVite?: boolean }) {
       "base-uri 'self'",
     ].join('; ');
     res.setHeader('Content-Security-Policy', csp);
+    if (req.path === '/sw.js' || req.path === '/pi-app-validation.txt') {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    }
     next();
   });
 
@@ -53,9 +55,6 @@ export function createApiApp(_options?: { includeStaticAndVite?: boolean }) {
   app.all('/api/leaderboard', (req, res) => void handleLeaderboard(req, res));
   app.all('/api/pi/auth/login', (req, res) => void handleAuthLogin(req, res));
   app.all('/api/pi/auth/logout', (req, res) => void handleAuthLogout(req, res));
-  app.all('/api/payments/approve', (req, res) => void handleApprovePayment(req, res));
-  app.all('/api/payments/complete', (req, res) => void handleCompletePayment(req, res));
-  app.all('/api/pi/payments/create', (req, res) => void handleCreatePayment(req, res));
   app.all('/api/pi/payments/approve', (req, res) => void handleApprovePayment(req, res));
   app.all('/api/pi/payments/complete', (req, res) => void handleCompletePayment(req, res));
   app.all('/api/pi/resume', (req, res) => void handleResumePayment(req, res));
@@ -78,7 +77,13 @@ async function startServer() {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (req, res) => {
-      if (req.path === '/pi-app-validation.txt' || req.path === '/validation-key.txt') {
+      if (
+        req.path.startsWith('/api/') ||
+        req.path === '/pi-app-validation.txt' ||
+        req.path === '/validation-key.txt' ||
+        req.path === '/sw.js' ||
+        req.path === '/manifest.webmanifest'
+      ) {
         res.status(404).end();
         return;
       }

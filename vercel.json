@@ -8,6 +8,33 @@
           "value": "script-src 'self' https://sdk.minepi.com; connect-src 'self' https://socialchain.app https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com https://arcade-rho-two.vercel.app https://*.minepi.com https://*.pinet.com https://*.piappengine.com https://fonts.googleapis.com https://fonts.gstatic.com; frame-ancestors 'self' https://*.pinet.com https://*.minepi.com https://develop.pi;"
         }
       ]
+    },
+    {
+      "source": "/sw.js",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/pi-app-validation.txt",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
     }
   ]
 }

@@ -11,10 +11,10 @@ const PI_AUTH_TIMEOUT_MS = 10_000;
 export const CHALLENGE_PRODUCT_ID = 'metro-runner-3d-challenge';
 
 export const NOT_REAL_PI_BROWSER_MESSAGE =
-  'STOP - You are NOT in Pi Browser. - This is a WebView/Chrome WebView, Pi popups can NEVER appear here. Close this completely, do NOT tap Sign in again here, open the REAL Pi Browser app (purple Pi icon from Play Store), then in Pi Browser type https://arcade-rho-two.vercel.app/ and tap Sign in.';
+  'STOP - NOT in Pi Browser. - This is WebView/Chrome, Pi popups can NEVER appear here. Close this, open REAL Pi Browser app purple Pi icon, type https://arcade-rho-two.vercel.app/';
 
 export function buildNotRealPiBrowserMessage(ua: string): string {
-  return `STOP - You are NOT in Pi Browser. UA = ${ua} - This is a WebView/Chrome WebView, Pi popups can NEVER appear here. Close this completely, do NOT tap Sign in again here, open the REAL Pi Browser app (purple Pi icon from Play Store), then in Pi Browser type https://arcade-rho-two.vercel.app/ and tap Sign in.`;
+  return `STOP - NOT in Pi Browser. UA=${ua} - This is WebView/Chrome, Pi popups can NEVER appear here. Close this, open REAL Pi Browser app purple Pi icon, type https://arcade-rho-two.vercel.app/`;
 }
 
 export class PiNotRealBrowserError extends Error {
@@ -129,33 +129,25 @@ export function isPiSdkLoaded(): boolean {
   return Boolean((window as PiSDKWindow).Pi);
 }
 
-export function isSandboxHostname(): boolean {
-  if (typeof window === 'undefined') return false;
-  const host = window.location.hostname.toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1';
-}
-
 /**
  * Initializes Pi SDK ONCE ON PAGE LOAD ONLY:
- * - On live HTTPS (arcade-rho-two.vercel.app / pinet.com) inside real mobile Pi Browser,
- *   sandbox MUST be false so sdk.minepi.com connects to the Pi Browser native bridge rather than sandbox.minepi.com.
- * - On localhost/127.0.0.1, sandbox is true.
+ * await Pi.init({ version: "2.0", sandbox: true }) guarded by window.__piDone.
+ * NEVER called inside tap handlers.
  */
 export async function initPiOnPageLoad(): Promise<'ready' | 'missing'> {
   if (typeof window === 'undefined') return 'missing';
   const win = window as PiSDKWindow;
   if (!win.Pi) return 'missing';
   if (win.__piDone) return 'ready';
-  win.__piDone = true;
-  const sandbox = isSandboxHostname();
   try {
-    await win.Pi.init({ version: '2.0', sandbox });
-    console.log('[PiAuth] Pi.init completed on page load:', { version: '2.0', sandbox });
+    await win.Pi.init({ version: '2.0', sandbox: true });
+    win.__piDone = true;
+    console.log('[PiAuth] Pi.init({ version: "2.0", sandbox: true }) completed once on page load');
   } catch (err) {
     win.__piDone = false;
     console.error('[PiAuth] Pi.init on page load failed:', err);
   }
-  return 'ready';
+  return win.__piDone ? 'ready' : 'missing';
 }
 
 /**
@@ -223,13 +215,13 @@ async function resumePayment(paymentId: string, txid?: string | null): Promise<v
 
 function buildDiagnosticsSuffix(): string {
   const { hasWindowPi, isRealPiBrowser, isWebView, userAgent, origin } = detectPiBrowser();
-  return `Pi exists: ${hasWindowPi} | isRealPiBrowser: ${isRealPiBrowser} | isWebView: ${isWebView} | Sandbox: ${isSandboxHostname()} | Origin: ${origin} | UA: ${userAgent}`;
+  return `Pi exists: ${hasWindowPi} | isRealPiBrowser: ${isRealPiBrowser} | isWebView: ${isWebView} | Origin: ${origin} | UA: ${userAgent}`;
 }
 
 /**
  * Tap-only Pi Sign-In (Popup 1):
  * - Calls Pi.authenticate(['username', 'payments'], onIncompletePaymentFound) SYNCHRONOUSLY
- *   as the FIRST SDK call in the tap handler with NO await, NO fetch, NO setTimeout, NO Pi.init before it.
+ *   as the VERY FIRST SDK call in the tap handler with NO await, NO fetch, NO setTimeout, NO Pi.init before it.
  * - Exchanges accessToken with App Studio AFTER Pi.authenticate resolves.
  * - Resumes any pending payment AFTER auth succeeds in a separate non-blocking try/catch.
  */
@@ -251,8 +243,8 @@ export function signInWithPi(): Promise<PiUser> {
     );
   }
 
-  if (!win.Pi) {
-    return Promise.reject(new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`));
+  if (!win.Pi || !win.__piDone) {
+    return Promise.reject(new Error('Wait for Ready'));
   }
 
   win.__authBusy = true;
@@ -264,7 +256,7 @@ export function signInWithPi(): Promise<PiUser> {
   } catch (syncErr) {
     win.__authBusy = false;
     const msg = syncErr instanceof Error ? syncErr.message : String(syncErr);
-    return Promise.reject(new Error(`Sign-in failed: ${msg}. ${buildDiagnosticsSuffix()}`));
+    return Promise.reject(new Error(`Auth failed: ${msg}. ${buildDiagnosticsSuffix()}`));
   }
 
   let timer: number | undefined;
