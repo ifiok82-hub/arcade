@@ -54,9 +54,10 @@ interface PiIncompletePayment {
 
 interface PiSDKWindow extends Window {
   __piDone?: boolean;
-  __authBusy?: boolean;
   __pendingPayment?: string | null;
   __pendingPaymentTxid?: string | null;
+  __piSignIn?: (e?: Event) => void;
+  __piPayChallenge?: (e?: Event) => void;
   Pi?: {
     init: (config: { version: string; sandbox?: boolean }) => Promise<void> | void;
     authenticate: (
@@ -95,7 +96,6 @@ export function clearPiSessionMemory(): void {
   inMemoryVerifiedUser = null;
   if (typeof window !== 'undefined') {
     const win = window as PiSDKWindow;
-    win.__authBusy = false;
     win.__pendingPayment = null;
     win.__pendingPaymentTxid = null;
   }
@@ -216,22 +216,19 @@ function buildDiagnosticsSuffix(): string {
 
 /**
  * Tap-only Pi Sign-In (Popup 1):
- * - Calls Pi.authenticate(['username'], onIncompletePaymentFound) SYNCHRONOUSLY
- *   as the VERY FIRST SDK call in the tap handler with NO await, NO fetch, NO setTimeout, NO Pi.init before it.
+ * - NEVER blocked by authInProgress or disabled button state.
+ * - Logs "TAP signin" and calls Pi.authenticate(['username'], onIncompletePaymentFound) SYNCHRONOUSLY
+ *   as the VERY FIRST SDK call on every tap with NO await, NO fetch, NO setTimeout, NO Pi.init before it.
  * - No local timeout: waits cleanly for Pi Browser popup approval or rejection.
  * - Exchanges accessToken with App Studio AFTER Pi.authenticate resolves.
  * - Resumes any pending payment AFTER auth succeeds in a separate non-blocking try/catch.
  */
 export function signInWithPi(): Promise<PiUser> {
+  console.log('TAP signin');
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
   const isRealPiBrowser = /PiBrowser/i.test(ua);
   if (!isRealPiBrowser) {
     return Promise.reject(new PiNotRealBrowserError(buildNotRealPiBrowserMessage(ua)));
-  }
-
-  const win = window as PiSDKWindow;
-  if (win.__authBusy) {
-    return Promise.reject(new Error('Sign-in is already waiting for Pi popup.'));
   }
 
   if (!navigator.onLine) {
@@ -240,23 +237,21 @@ export function signInWithPi(): Promise<PiUser> {
     );
   }
 
-  if (!win.Pi || !win.__piDone) {
-    return Promise.reject(new Error('Wait for Ready'));
+  const win = window as PiSDKWindow;
+  if (!win.Pi) {
+    return Promise.reject(new Error('Pi SDK missing, reload'));
   }
 
-  win.__authBusy = true;
-
   // CRITICAL: Invoke Pi.authenticate(['username'], onIncompletePaymentFound) SYNCHRONOUSLY
-  // with ZERO prior await / fetch / setTimeout / Pi.init
+  // on every tap with ZERO prior await / fetch / setTimeout / Pi.init / authInProgress gate
   let rawAuthPromise: Promise<{ accessToken: string; user?: { uid?: string; username?: string } }>;
   try {
     rawAuthPromise = win.Pi.authenticate(['username'], onIncompletePaymentFound);
   } catch (syncErr) {
-    win.__authBusy = false;
     const msg = syncErr instanceof Error ? syncErr.message : String(syncErr);
     return Promise.reject(
       new Error(
-        `Auth failed: ${msg} - Check Pi Developers App URL = https://arcade-rho-two.vercel.app/ and Testnet + app wallet. ${buildDiagnosticsSuffix()}`,
+        `Auth failed: ${msg} - Tap Sign in again, button stays alive. ${buildDiagnosticsSuffix()}`,
       ),
     );
   }
@@ -290,7 +285,7 @@ export function signInWithPi(): Promise<PiUser> {
         !appStudioData.user?.uid ||
         !appStudioData.user?.username
       ) {
-        throw new Error('Invalid App Studio response');
+        throw new Error('Invalid App Studio');
       }
 
       inMemoryAppStudioToken = appStudioData.sessionToken;
@@ -324,11 +319,8 @@ export function signInWithPi(): Promise<PiUser> {
         throw new Error(msg);
       }
       throw new Error(
-        `Auth failed: ${msg} - Check Pi Developers App URL = https://arcade-rho-two.vercel.app/ and Testnet + app wallet. ${buildDiagnosticsSuffix()}`,
+        `Auth failed: ${msg} - Tap Sign in again, button stays alive. ${buildDiagnosticsSuffix()}`,
       );
-    })
-    .finally(() => {
-      win.__authBusy = false;
     });
 }
 
@@ -373,6 +365,8 @@ export function payMetroRunnerChallenge(
   if (!win.Pi) {
     return Promise.reject(new Error(`Pi SDK missing. ${buildDiagnosticsSuffix()}`));
   }
+
+  console.log('TAP payMetroRunnerChallenge');
 
   return new Promise((resolve, reject) => {
     let settled = false;

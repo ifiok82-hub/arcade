@@ -151,19 +151,10 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
       <div className="mt-4 space-y-2.5">
         <button
           type="button"
-          disabled={!isOnline || loading}
           onClick={() => void handleLogin()}
-          className="w-full min-h-[48px] rounded-xl bg-amber-400 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50 transition-colors"
+          className="pointer-events-auto relative z-[9999] cursor-pointer w-full min-h-[48px] rounded-xl bg-amber-400 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-amber-300 transition-colors"
         >
-          {loading
-            ? 'Signing in...'
-            : piAuthStatus === 'not_pi_browser'
-              ? 'Open in Real Pi Browser'
-              : piAuthStatus === 'error'
-                ? 'Try Pi Sign In Again'
-                : verifiedActive
-                  ? 'Reconnect Pi Account'
-                  : 'Sign in with Pi'}
+          {verifiedActive ? 'Signed in' : 'Sign in with Pi'}
         </button>
 
         <button

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Coins,
   Crosshair,
   Flame,
   Gamepad2,
@@ -71,6 +72,13 @@ import type {
 type HubTab = 'games' | 'leaderboard' | 'shop' | 'security' | 'profile';
 type PiAuthStatus = 'idle' | 'signing_in' | 'error' | 'not_pi_browser';
 
+declare global {
+  interface Window {
+    __piSignIn?: (e?: Event) => void;
+    __piPayChallenge?: (e?: Event) => void;
+  }
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
   const [save, setSave] = useState<PlayerSaveData>(() => loadSaveData());
@@ -90,6 +98,11 @@ export default function App() {
   const [piAuthError, setPiAuthError] = useState<string | null>(null);
   const [piAuthInfo, setPiAuthInfo] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  const authCallSeqRef = useRef(0);
+  const headerSigninBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cardSigninBtnRef = useRef<HTMLButtonElement | null>(null);
+  const payChallengeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -241,9 +254,9 @@ export default function App() {
   );
 
   const handlePiLogin = () => {
-    if (piAuthStatus === 'signing_in') return Promise.resolve();
+    const seq = ++authCallSeqRef.current;
 
-    // Call signInWithPi FIRST so Pi.authenticate runs synchronously inside click stack before any React state update
+    // Call signInWithPi FIRST so Pi.authenticate(['username'], onIncompletePaymentFound) runs synchronously on EVERY tap
     const authPromise = signInWithPi();
     setPiAuthStatus('signing_in');
     setPiAuthError(null);
@@ -254,7 +267,8 @@ export default function App() {
         setPiSdkStatus('ready');
         setPiSessionVerified(true);
         setPiAuthStatus('idle');
-        setPiAuthInfo(null);
+        setPiAuthError(null);
+        setPiAuthInfo(`Signed in as @${user.username}`);
         soundSynth.playUnlock();
         updateSave((prev) => ({
           ...prev,
@@ -269,11 +283,19 @@ export default function App() {
         void syncPendingRuns();
       })
       .catch((err) => {
+        if (seq !== authCallSeqRef.current) return;
         const message = err instanceof Error ? err.message : 'Unable to sign in with Pi.';
         setPiSessionVerified(false);
         setPiAuthStatus(err instanceof PiNotRealBrowserError ? 'not_pi_browser' : 'error');
         setPiAuthInfo(null);
         setPiAuthError(message);
+        if (cardSigninBtnRef.current) {
+          cardSigninBtnRef.current.textContent = 'Sign in with Pi';
+          cardSigninBtnRef.current.disabled = false;
+        }
+        if (headerSigninBtnRef.current) {
+          headerSigninBtnRef.current.disabled = false;
+        }
         throw err;
       });
   };
@@ -293,7 +315,7 @@ export default function App() {
       return Promise.resolve();
     }
     if (piSdkStatus === 'missing') {
-      showToast('Pi SDK not loaded. Open in Pi Browser');
+      showToast('Pi SDK missing, reload');
       return Promise.resolve();
     }
     const verified = getVerifiedPiUser();
@@ -302,7 +324,7 @@ export default function App() {
       return Promise.resolve();
     }
 
-    // Call payMetroRunnerChallenge SYNCHRONOUSLY before updating busy state
+    // Call payMetroRunnerChallenge SYNCHRONOUSLY as first SDK call
     const payPromise = payMetroRunnerChallenge((statusMsg) => showToast(statusMsg));
     setBusyTournamentGame(gameId);
 
@@ -500,16 +522,68 @@ export default function App() {
   const featuredTournamentActive = hasActiveTournamentPass(save, featuredGame.id);
   const piSdkReady = piSdkStatus === 'ready' || isVerifiedPiUser;
 
-  const authButtonText =
-    piAuthStatus === 'signing_in'
-      ? 'Signing in...'
-      : piAuthStatus === 'not_pi_browser'
-        ? 'Open in Real Pi Browser'
-        : piAuthStatus === 'error'
-          ? 'Try Pi Sign In Again'
-          : isVerifiedPiUser
-            ? displayName
-            : 'Sign in with Pi';
+  // NEVER lock button text to "Signing in..." or set disabled=true
+  const cardAuthButtonText = isVerifiedPiUser ? 'Signed in' : 'Sign in with Pi';
+  const headerAuthButtonText = isVerifiedPiUser ? displayName : 'Sign in with Pi';
+
+  const latestPiSignInRef = useRef<(e?: Event) => void>(() => {});
+  latestPiSignInRef.current = (e?: Event) => {
+    if (e) {
+      const ev = e as Event & { __piHandled?: boolean };
+      if (ev.__piHandled) return;
+      ev.__piHandled = true;
+      ev.preventDefault();
+    }
+    void handlePiLogin().catch(() => {});
+  };
+
+  const latestPiPayRef = useRef<(e?: Event) => void>(() => {});
+  latestPiPayRef.current = (e?: Event) => {
+    if (e) {
+      const ev = e as Event & { __piHandled?: boolean };
+      if (ev.__piHandled) return;
+      ev.__piHandled = true;
+      ev.preventDefault();
+    }
+    void handleEnterTournament('metro_runner');
+  };
+
+  useEffect(() => {
+    const win = window as Window & {
+      __piSignIn?: (e?: Event) => void;
+      __piPayChallenge?: (e?: Event) => void;
+    };
+    const onSignIn = (e?: Event) => latestPiSignInRef.current(e);
+    const onPay = (e?: Event) => latestPiPayRef.current(e);
+    win.__piSignIn = onSignIn;
+    win.__piPayChallenge = onPay;
+
+    const headerBtn = headerSigninBtnRef.current;
+    const cardBtn = cardSigninBtnRef.current;
+    const payBtn = payChallengeBtnRef.current;
+
+    if (headerBtn) {
+      headerBtn.setAttribute('onclick', 'window.__piSignIn && window.__piSignIn(event)');
+      headerBtn.disabled = false;
+      headerBtn.addEventListener('click', onSignIn);
+    }
+    if (cardBtn) {
+      cardBtn.setAttribute('onclick', 'window.__piSignIn && window.__piSignIn(event)');
+      cardBtn.disabled = false;
+      cardBtn.addEventListener('click', onSignIn);
+    }
+    if (payBtn) {
+      payBtn.setAttribute('onclick', 'window.__piPayChallenge && window.__piPayChallenge(event)');
+      payBtn.disabled = false;
+      payBtn.addEventListener('click', onPay);
+    }
+
+    return () => {
+      if (headerBtn) headerBtn.removeEventListener('click', onSignIn);
+      if (cardBtn) cardBtn.removeEventListener('click', onSignIn);
+      if (payBtn) payBtn.removeEventListener('click', onPay);
+    };
+  }, [hubTab, activeGame, piSdkStatus, isVerifiedPiUser, isOnline, featuredGame.id]);
 
   // ACTIVE GAME VIEWPORT
   if (activeGame) {
@@ -683,23 +757,33 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
 
+            <div
+              title="Non-transferable in-game Training Coins earned in play"
+              className="flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-[#1F1240] px-2.5 py-1.5"
+            >
+              <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="font-mono-num text-xs sm:text-sm font-bold text-amber-300">
+                {save.totalCoins.toLocaleString()}
+              </span>
+            </div>
+
             <button
+              ref={headerSigninBtnRef}
+              id="headerSigninBtn"
               type="button"
-              onClick={() => {
-                soundSynth.playClick();
-                setHubTab('profile');
-              }}
-              aria-label={isVerifiedPiUser ? `Profile ${displayName}` : 'Open Profile'}
-              className={`min-h-[40px] flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+              onClick={(e) => window.__piSignIn?.(e.nativeEvent)}
+              className={`pointer-events-auto relative z-[9999] cursor-pointer min-h-[40px] flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                 isVerifiedPiUser
                   ? 'border-purple-400/30 bg-[#1F1240] text-white'
-                  : 'border-white/15 bg-[#1F1240] text-slate-200 hover:bg-[#2A1956]'
+                  : 'border-amber-400/50 bg-amber-400 text-slate-950 hover:bg-amber-300'
               }`}
             >
-              <User className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-              <span className="max-w-[140px] truncate">
-                {isVerifiedPiUser ? displayName : 'Profile'}
-              </span>
+              <User
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isVerifiedPiUser ? 'text-amber-400' : 'text-slate-950'
+                }`}
+              />
+              <span className="max-w-[140px] truncate">{headerAuthButtonText}</span>
             </button>
 
             <button
@@ -744,11 +828,13 @@ export default function App() {
                 </div>
               )}
 
-              {!isVerifiedPiUser && isOnline && piSdkStatus !== 'missing' && (
+              {isOnline && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-amber-400/40 bg-[#1B1038] px-4 py-3">
                   <div className="text-xs text-slate-200 min-w-0">
                     <div>
-                      <span className="font-semibold text-amber-300">Tap Sign in with Pi: </span>
+                      <span className="font-semibold text-amber-300">
+                        {isVerifiedPiUser ? `Signed in: ${displayName} ` : 'Tap Sign in with Pi: '}
+                      </span>
                       Unlock Metro Runner 3D Challenge (0.1 Testnet π).
                     </div>
                     {piAuthInfo && (
@@ -759,14 +845,13 @@ export default function App() {
                     )}
                   </div>
                   <button
+                    ref={cardSigninBtnRef}
+                    id="signinBtn"
                     type="button"
-                    disabled={piAuthStatus === 'signing_in'}
-                    onClick={() => {
-                      void handlePiLogin().catch(() => {});
-                    }}
-                    className="min-h-[40px] shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
+                    onClick={(e) => window.__piSignIn?.(e.nativeEvent)}
+                    className="pointer-events-auto relative z-[9999] cursor-pointer min-h-[40px] shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
                   >
-                    {authButtonText}
+                    {cardAuthButtonText}
                   </button>
                 </div>
               )}
@@ -818,10 +903,11 @@ export default function App() {
                     </button>
                     {featuredGame.id === 'metro_runner' && (
                       <button
+                        ref={payChallengeBtnRef}
+                        id="payChallengeBtn"
                         type="button"
-                        disabled={busyTournamentGame === featuredGame.id}
-                        onClick={() => void handleEnterTournament(featuredGame.id)}
-                        className={`min-h-[52px] flex items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-semibold whitespace-nowrap transition-colors ${
+                        onClick={(e) => window.__piPayChallenge?.(e.nativeEvent)}
+                        className={`pointer-events-auto relative z-[9999] cursor-pointer min-h-[52px] flex items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-semibold whitespace-nowrap transition-colors ${
                           featuredTournamentActive
                             ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
                             : 'border-amber-400/40 bg-[#1B1038] text-amber-200 hover:bg-[#271750]'
@@ -830,7 +916,7 @@ export default function App() {
                         <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
                         <span>
                           {busyTournamentGame === featuredGame.id
-                            ? 'Processing...'
+                            ? 'Approving...'
                             : featuredTournamentActive
                               ? 'Tournament Active'
                               : '0.1 Testnet π Challenge'}
