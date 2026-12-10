@@ -53,8 +53,8 @@ interface PiSDKWindow extends Window {
   __piDone?: boolean;
   __pendingPayment?: string | null;
   __pendingPaymentTxid?: string | null;
-  __piSignIn?: (e?: Event) => void;
-  __piPayChallenge?: (e?: Event) => void;
+  __piSignIn?: (e?: Event) => boolean;
+  __piPay?: (e?: Event) => boolean;
   Pi?: {
     init: (config: { version: string; sandbox?: boolean }) => Promise<void> | void;
     authenticate: (
@@ -74,9 +74,95 @@ let inMemoryBackendSessionToken: string | null = null;
 let inMemoryVerifiedUser: { uid: string; username: string } | null = null;
 
 let challengeRecoveredHandler: (() => void) | null = null;
+let externalSignInHandler: ((e?: Event) => void) | null = null;
+let externalPayHandler: ((e?: Event) => void) | null = null;
 
 export function setOnChallengeRecovered(handler: (() => void) | null): void {
   challengeRecoveredHandler = handler;
+}
+
+export function setGlobalPiButtonHandlers(handlers: {
+  onSignIn?: (e?: Event) => void;
+  onPay?: (e?: Event) => void;
+}): void {
+  externalSignInHandler = handlers.onSignIn ?? null;
+  externalPayHandler = handlers.onPay ?? null;
+  bindAllPiButtons();
+}
+
+export function bindAllPiButtons(): void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return;
+  const win = window as PiSDKWindow;
+  try {
+    document.querySelectorAll<HTMLButtonElement>('.pi-signin-btn').forEach((btn) => {
+      btn.disabled = false;
+      btn.removeEventListener('click', win.__piSignIn as EventListener);
+      btn.addEventListener('click', win.__piSignIn as EventListener);
+      btn.onclick = win.__piSignIn || null;
+      btn.setAttribute('onclick', 'window.__piSignIn && window.__piSignIn(event);return false;');
+    });
+    document.querySelectorAll<HTMLButtonElement>('.pi-pay-btn').forEach((btn) => {
+      btn.disabled = false;
+      btn.removeEventListener('click', win.__piPay as EventListener);
+      btn.addEventListener('click', win.__piPay as EventListener);
+      btn.onclick = win.__piPay || null;
+      btn.setAttribute('onclick', 'window.__piPay && window.__piPay(event);return false;');
+    });
+  } catch (err) {
+    piLog('Button bind error', err);
+  }
+}
+
+// Define global handlers FIRST at module evaluation time before any Pi.init or React mount
+if (typeof window !== 'undefined') {
+  const win = window as PiSDKWindow;
+  win.__piSignIn = function globalPiSignIn(e?: Event): boolean {
+    try {
+      if (e) {
+        const ev = e as Event & { __piHandled?: boolean };
+        if (ev.__piHandled) return false;
+        ev.__piHandled = true;
+        ev.preventDefault?.();
+      }
+      if (externalSignInHandler) {
+        externalSignInHandler(e);
+      } else {
+        void signInWithPi().catch((err) => {
+          piLog('Auth failed', err);
+          if (typeof document !== 'undefined') {
+            document.querySelectorAll<HTMLButtonElement>('.pi-signin-btn').forEach((b) => {
+              b.textContent = 'Sign in with Pi';
+              b.disabled = false;
+            });
+          }
+        });
+      }
+    } catch (err) {
+      piLog('Global signin error', err);
+    }
+    return false;
+  };
+
+  win.__piPay = function globalPiPay(e?: Event): boolean {
+    try {
+      if (e) {
+        const ev = e as Event & { __piHandled?: boolean };
+        if (ev.__piHandled) return false;
+        ev.__piHandled = true;
+        ev.preventDefault?.();
+      }
+      if (externalPayHandler) {
+        externalPayHandler(e);
+      } else {
+        void payMetroRunnerChallenge().catch((err) => {
+          piLog('Payment error', err);
+        });
+      }
+    } catch (err) {
+      piLog('Global pay error', err);
+    }
+    return false;
+  };
 }
 
 export function getSessionToken(): string | null {

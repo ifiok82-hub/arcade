@@ -19,10 +19,19 @@
     background-color: #0d061a;
     color: #f8fafc;
     font-family: var(--font-sans);
-    touch-action: none;
+    touch-action: manipulation;
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
   }
+}
+
+.pi-signin-btn,
+.pi-pay-btn {
+  pointer-events: auto !important;
+  position: relative;
+  z-index: 9999;
+  cursor: pointer;
+  touch-action: manipulation !important;
 }
 
 .font-display {

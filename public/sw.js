@@ -1,7 +1,5 @@
-const CACHE_NAME = 'pi-arcade-static-v1';
+const CACHE_NAME = 'pi-arcade-static-v2';
 const STATIC_ASSETS = [
-  '/',
-  '/index.html',
   '/manifest.webmanifest',
   '/icon-192.png',
   '/icon-512.png',
@@ -46,6 +44,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Network-first for HTML navigation so fresh Vercel deploys always win immediately
+  if (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
+    event.respondWith(
+      fetch(req)
+        .then((networkRes) => {
+          if (networkRes && networkRes.status === 200 && networkRes.type === 'basic') {
+            const copy = networkRes.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy)).catch(() => {});
+          }
+          return networkRes;
+        })
+        .catch(() => caches.match('/index.html').then((c) => c || new Response('', { status: 503 }))),
+    );
+    return;
+  }
+
   // Cache-first for static assets
   event.respondWith(
     caches.match(req).then((cached) => {
@@ -58,12 +72,7 @@ self.addEventListener('fetch', (event) => {
           }
           return networkRes;
         })
-        .catch(() => {
-          if (req.mode === 'navigate') {
-            return caches.match('/index.html');
-          }
-          return new Response('', { status: 503 });
-        });
+        .catch(() => new Response('', { status: 503 }));
     }),
   );
 });

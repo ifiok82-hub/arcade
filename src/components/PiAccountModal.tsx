@@ -99,9 +99,10 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
       {/* Auth Actions */}
       <div className="mt-4 space-y-2.5">
         <button
+          id="signinBtnProfile"
           type="button"
           onClick={() => void handleLogin()}
-          className="pointer-events-auto relative z-[9999] cursor-pointer w-full min-h-[48px] rounded-xl bg-amber-400 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-amber-300 transition-colors"
+          className="pi-signin-btn pointer-events-auto relative z-[9999] cursor-pointer touch-manipulation w-full min-h-[48px] rounded-xl bg-amber-400 px-4 py-3 text-sm font-bold text-slate-950 hover:bg-amber-300 transition-colors"
         >
           {verifiedActive ? 'Signed in' : 'Sign in with Pi'}
         </button>

@@ -39,12 +39,14 @@ import {
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { appendSecurityAudit } from './services/integrity';
 import {
+  bindAllPiButtons,
   getVerifiedPiUser,
   initPiOnPageLoad,
   isPiSdkLoaded,
   logoutPiSession,
   payMetroRunnerChallenge,
   piLog,
+  setGlobalPiButtonHandlers,
   setOnChallengeRecovered,
   signInWithPi,
   syncRunsToServer,
@@ -71,8 +73,8 @@ type HubTab = 'games' | 'leaderboard' | 'shop' | 'security' | 'profile';
 
 declare global {
   interface Window {
-    __piSignIn?: (e?: Event) => void;
-    __piPayChallenge?: (e?: Event) => void;
+    __piSignIn?: (e?: Event) => boolean;
+    __piPay?: (e?: Event) => boolean;
   }
 }
 
@@ -92,9 +94,6 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const authCallSeqRef = useRef(0);
-  const headerSigninBtnRef = useRef<HTMLButtonElement | null>(null);
-  const cardSigninBtnRef = useRef<HTMLButtonElement | null>(null);
-  const payChallengeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -251,13 +250,10 @@ export default function App() {
         if (seq !== authCallSeqRef.current) return;
         setPiSessionVerified(false);
         piLog('Auth failed', err);
-        if (cardSigninBtnRef.current) {
-          cardSigninBtnRef.current.textContent = 'Sign in with Pi';
-          cardSigninBtnRef.current.disabled = false;
-        }
-        if (headerSigninBtnRef.current) {
-          headerSigninBtnRef.current.disabled = false;
-        }
+        document.querySelectorAll<HTMLButtonElement>('.pi-signin-btn').forEach((b) => {
+          b.textContent = 'Sign in with Pi';
+          b.disabled = false;
+        });
         throw err;
       });
   };
@@ -476,62 +472,25 @@ export default function App() {
   const headerAuthButtonText = isVerifiedPiUser ? displayName : 'Sign in with Pi';
 
   const latestPiSignInRef = useRef<(e?: Event) => void>(() => {});
-  latestPiSignInRef.current = (e?: Event) => {
-    if (e) {
-      const ev = e as Event & { __piHandled?: boolean };
-      if (ev.__piHandled) return;
-      ev.__piHandled = true;
-      ev.preventDefault();
-    }
+  latestPiSignInRef.current = () => {
     void handlePiLogin().catch(() => {});
   };
 
   const latestPiPayRef = useRef<(e?: Event) => void>(() => {});
-  latestPiPayRef.current = (e?: Event) => {
-    if (e) {
-      const ev = e as Event & { __piHandled?: boolean };
-      if (ev.__piHandled) return;
-      ev.__piHandled = true;
-      ev.preventDefault();
-    }
+  latestPiPayRef.current = () => {
     void handleEnterTournament('metro_runner');
   };
 
+  // Attach global listeners FIRST before Pi.init / async work using querySelectorAll('.pi-signin-btn') & ('.pi-pay-btn')
   useEffect(() => {
-    const win = window as Window & {
-      __piSignIn?: (e?: Event) => void;
-      __piPayChallenge?: (e?: Event) => void;
-    };
-    const onSignIn = (e?: Event) => latestPiSignInRef.current(e);
-    const onPay = (e?: Event) => latestPiPayRef.current(e);
-    win.__piSignIn = onSignIn;
-    win.__piPayChallenge = onPay;
+    setGlobalPiButtonHandlers({
+      onSignIn: (e?: Event) => latestPiSignInRef.current(e),
+      onPay: (e?: Event) => latestPiPayRef.current(e),
+    });
+  }, []);
 
-    const headerBtn = headerSigninBtnRef.current;
-    const cardBtn = cardSigninBtnRef.current;
-    const payBtn = payChallengeBtnRef.current;
-
-    if (headerBtn) {
-      headerBtn.setAttribute('onclick', 'window.__piSignIn && window.__piSignIn(event)');
-      headerBtn.disabled = false;
-      headerBtn.addEventListener('click', onSignIn);
-    }
-    if (cardBtn) {
-      cardBtn.setAttribute('onclick', 'window.__piSignIn && window.__piSignIn(event)');
-      cardBtn.disabled = false;
-      cardBtn.addEventListener('click', onSignIn);
-    }
-    if (payBtn) {
-      payBtn.setAttribute('onclick', 'window.__piPayChallenge && window.__piPayChallenge(event)');
-      payBtn.disabled = false;
-      payBtn.addEventListener('click', onPay);
-    }
-
-    return () => {
-      if (headerBtn) headerBtn.removeEventListener('click', onSignIn);
-      if (cardBtn) cardBtn.removeEventListener('click', onSignIn);
-      if (payBtn) payBtn.removeEventListener('click', onPay);
-    };
+  useEffect(() => {
+    bindAllPiButtons();
   }, [hubTab, activeGame, isVerifiedPiUser, isOnline, featuredGame.id]);
 
   // ACTIVE GAME VIEWPORT
@@ -715,11 +674,10 @@ export default function App() {
             </div>
 
             <button
-              ref={headerSigninBtnRef}
-              id="headerSigninBtn"
+              id="signinBtnHeader"
               type="button"
               onClick={(e) => window.__piSignIn?.(e.nativeEvent)}
-              className={`pointer-events-auto relative z-[9999] cursor-pointer min-h-[40px] flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
+              className={`pi-signin-btn pointer-events-auto relative z-[9999] cursor-pointer touch-manipulation min-h-[40px] flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                 isVerifiedPiUser
                   ? 'border-purple-400/30 bg-[#1F1240] text-white'
                   : 'border-amber-400/50 bg-amber-400 text-slate-950 hover:bg-amber-300'
@@ -746,12 +704,12 @@ export default function App() {
       </header>
 
       {/* Main Content Area */}
-      <main className="flex-1 overflow-hidden">
+      <main className="flex-1 overflow-hidden pointer-events-auto">
         {hubTab === 'games' && (
-          <div className="h-full overflow-y-auto px-4 py-4 pb-24">
-            <div className="mx-auto max-w-6xl space-y-5">
+          <div className="h-full overflow-y-auto px-4 py-4 pb-24 pointer-events-auto">
+            <div className="mx-auto max-w-6xl space-y-5 pointer-events-auto">
               {isOnline && (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-amber-400/40 bg-[#1B1038] px-4 py-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-2xl border border-amber-400/40 bg-[#1B1038] px-4 py-3 pointer-events-auto">
                   <div className="text-xs font-medium text-slate-200 min-w-0">
                     <span className="font-semibold text-amber-300">
                       Metro Runner 3D Challenge - 0.1 Testnet π
@@ -763,11 +721,10 @@ export default function App() {
                     )}
                   </div>
                   <button
-                    ref={cardSigninBtnRef}
-                    id="signinBtn"
+                    id="signinBtnCard"
                     type="button"
                     onClick={(e) => window.__piSignIn?.(e.nativeEvent)}
-                    className="pointer-events-auto relative z-[9999] cursor-pointer min-h-[40px] shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
+                    className="pi-signin-btn pointer-events-auto relative z-[9999] cursor-pointer touch-manipulation min-h-[40px] shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 whitespace-nowrap"
                   >
                     {cardAuthButtonText}
                   </button>
@@ -815,11 +772,10 @@ export default function App() {
                     </button>
                     {featuredGame.id === 'metro_runner' && (
                       <button
-                        ref={payChallengeBtnRef}
                         id="payChallengeBtn"
                         type="button"
-                        onClick={(e) => window.__piPayChallenge?.(e.nativeEvent)}
-                        className={`pointer-events-auto relative z-[9999] cursor-pointer min-h-[52px] flex items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-semibold whitespace-nowrap transition-colors ${
+                        onClick={(e) => window.__piPay?.(e.nativeEvent)}
+                        className={`pi-pay-btn pointer-events-auto relative z-[9999] cursor-pointer touch-manipulation min-h-[52px] flex items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-semibold whitespace-nowrap transition-colors ${
                           featuredTournamentActive
                             ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
                             : 'border-amber-400/40 bg-[#1B1038] text-amber-200 hover:bg-[#271750]'
