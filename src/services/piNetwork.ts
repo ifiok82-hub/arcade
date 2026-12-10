@@ -7,7 +7,6 @@ const PI_COMPLETE_URL = `${VERCEL_APP_URL}/api/pi/payments/complete`;
 const PI_RESUME_URL = `${VERCEL_APP_URL}/api/pi/resume`;
 const APP_STUDIO_LOGIN_URL =
   'https://backend.appstudio-u7cm9zhmha0ruwv8.piappengine.com/pi/auth/v1/login';
-const PI_AUTH_TIMEOUT_MS = 10_000;
 export const CHALLENGE_PRODUCT_ID = 'metro-runner-3d-challenge';
 
 export const NOT_REAL_PI_BROWSER_MESSAGE =
@@ -71,8 +70,6 @@ interface PiSDKWindow extends Window {
   };
 }
 
-let paymentsScopeGranted = false;
-
 // Session tokens & verified identity live strictly in memory (never localStorage/sessionStorage)
 let inMemoryAppStudioToken: string | null = null;
 let inMemoryBackendSessionToken: string | null = null;
@@ -96,7 +93,6 @@ export function clearPiSessionMemory(): void {
   inMemoryAppStudioToken = null;
   inMemoryBackendSessionToken = null;
   inMemoryVerifiedUser = null;
-  paymentsScopeGranted = false;
   if (typeof window !== 'undefined') {
     const win = window as PiSDKWindow;
     win.__authBusy = false;
@@ -220,8 +216,9 @@ function buildDiagnosticsSuffix(): string {
 
 /**
  * Tap-only Pi Sign-In (Popup 1):
- * - Calls Pi.authenticate(['username', 'payments'], onIncompletePaymentFound) SYNCHRONOUSLY
+ * - Calls Pi.authenticate(['username'], onIncompletePaymentFound) SYNCHRONOUSLY
  *   as the VERY FIRST SDK call in the tap handler with NO await, NO fetch, NO setTimeout, NO Pi.init before it.
+ * - No local timeout: waits cleanly for Pi Browser popup approval or rejection.
  * - Exchanges accessToken with App Studio AFTER Pi.authenticate resolves.
  * - Resumes any pending payment AFTER auth succeeds in a separate non-blocking try/catch.
  */
@@ -249,34 +246,28 @@ export function signInWithPi(): Promise<PiUser> {
 
   win.__authBusy = true;
 
-  // CRITICAL: Invoke Pi.authenticate SYNCHRONOUSLY with ZERO prior await / fetch / setTimeout / Pi.init
+  // CRITICAL: Invoke Pi.authenticate(['username'], onIncompletePaymentFound) SYNCHRONOUSLY
+  // with ZERO prior await / fetch / setTimeout / Pi.init
   let rawAuthPromise: Promise<{ accessToken: string; user?: { uid?: string; username?: string } }>;
   try {
-    rawAuthPromise = win.Pi.authenticate(['username', 'payments'], onIncompletePaymentFound);
+    rawAuthPromise = win.Pi.authenticate(['username'], onIncompletePaymentFound);
   } catch (syncErr) {
     win.__authBusy = false;
     const msg = syncErr instanceof Error ? syncErr.message : String(syncErr);
-    return Promise.reject(new Error(`Auth failed: ${msg}. ${buildDiagnosticsSuffix()}`));
+    return Promise.reject(
+      new Error(
+        `Auth failed: ${msg} - Check Pi Developers App URL = https://arcade-rho-two.vercel.app/ and Testnet + app wallet. ${buildDiagnosticsSuffix()}`,
+      ),
+    );
   }
 
-  let timer: number | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = window.setTimeout(() => {
-      win.__authBusy = false;
-      reject(new Error(`Pi sign-in timed out after 10s. ${buildDiagnosticsSuffix()}`));
-    }, PI_AUTH_TIMEOUT_MS);
-  });
-
-  return Promise.race([rawAuthPromise, timeoutPromise])
+  return rawAuthPromise
     .then(async (auth) => {
-      if (timer !== undefined) window.clearTimeout(timer);
-
       if (!auth || typeof auth.accessToken !== 'string' || !auth.accessToken.trim()) {
         throw new Error('No accessToken');
       }
 
       const cleanAccessToken = auth.accessToken.trim();
-      paymentsScopeGranted = true;
 
       const appStudioRes = await fetch(APP_STUDIO_LOGIN_URL, {
         method: 'POST',
@@ -325,19 +316,18 @@ export function signInWithPi(): Promise<PiUser> {
       };
     })
     .catch((err) => {
-      if (timer !== undefined) window.clearTimeout(timer);
       const e = err as { message?: string; code?: string | number } | null;
       const msg = e?.message || String(err);
-      const code = e?.code ?? 'none';
       console.error('PI AUTH ERROR:', msg, err);
 
       if (msg.includes('Pi exists:') || msg.includes('Offline mode active.')) {
         throw new Error(msg);
       }
-      throw new Error(`Sign-in failed: ${msg} (code: ${code}). ${buildDiagnosticsSuffix()}`);
+      throw new Error(
+        `Auth failed: ${msg} - Check Pi Developers App URL = https://arcade-rho-two.vercel.app/ and Testnet + app wallet. ${buildDiagnosticsSuffix()}`,
+      );
     })
     .finally(() => {
-      if (timer !== undefined) window.clearTimeout(timer);
       win.__authBusy = false;
     });
 }
@@ -369,7 +359,7 @@ export function payMetroRunnerChallenge(
   txid: string;
   completed: boolean;
 }> {
-  if (!inMemoryAppStudioToken || !inMemoryVerifiedUser || !paymentsScopeGranted) {
+  if (!inMemoryAppStudioToken || !inMemoryVerifiedUser) {
     return Promise.reject(new Error('Sign in first'));
   }
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';

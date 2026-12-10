@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Coins,
   Crosshair,
   Flame,
   Gamepad2,
@@ -248,7 +247,7 @@ export default function App() {
     const authPromise = signInWithPi();
     setPiAuthStatus('signing_in');
     setPiAuthError(null);
-    setPiAuthInfo('Waiting for Pi popup...');
+    setPiAuthInfo('Waiting for Pi popup - approve in Pi Browser...');
 
     return authPromise
       .then((user) => {
@@ -684,40 +683,23 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
 
-            <div
-              title="Non-transferable in-game Training Coins earned in play"
-              className="flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-[#1F1240] px-2.5 py-1.5"
-            >
-              <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="font-mono-num text-xs sm:text-sm font-bold text-amber-300">
-                {save.totalCoins.toLocaleString()}
-              </span>
-            </div>
-
             <button
               type="button"
-              disabled={piAuthStatus === 'signing_in'}
               onClick={() => {
-                if (!isVerifiedPiUser && isOnline) {
-                  void handlePiLogin().catch((err) => {
-                    showToast(err instanceof Error ? err.message : 'Unable to sign in with Pi');
-                  });
-                } else {
-                  setHubTab('profile');
-                }
+                soundSynth.playClick();
+                setHubTab('profile');
               }}
+              aria-label={isVerifiedPiUser ? `Profile ${displayName}` : 'Open Profile'}
               className={`min-h-[40px] flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                 isVerifiedPiUser
                   ? 'border-purple-400/30 bg-[#1F1240] text-white'
-                  : 'border-amber-400/50 bg-amber-400 text-slate-950 hover:bg-amber-300'
+                  : 'border-white/15 bg-[#1F1240] text-slate-200 hover:bg-[#2A1956]'
               }`}
             >
-              <User
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  isVerifiedPiUser ? 'text-amber-400' : 'text-slate-950'
-                }`}
-              />
-              <span className="max-w-[140px] truncate">{authButtonText}</span>
+              <User className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+              <span className="max-w-[140px] truncate">
+                {isVerifiedPiUser ? displayName : 'Profile'}
+              </span>
             </button>
 
             <button
@@ -780,9 +762,7 @@ export default function App() {
                     type="button"
                     disabled={piAuthStatus === 'signing_in'}
                     onClick={() => {
-                      void handlePiLogin().catch((err) => {
-                        showToast(err instanceof Error ? err.message : 'Unable to sign in with Pi.');
-                      });
+                      void handlePiLogin().catch(() => {});
                     }}
                     className="min-h-[40px] shrink-0 rounded-xl bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-60 whitespace-nowrap"
                   >
@@ -836,25 +816,27 @@ export default function App() {
                       <Play className="w-5 h-5 fill-slate-950" />
                       <span>PLAY 3D NOW</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busyTournamentGame === featuredGame.id}
-                      onClick={() => void handleEnterTournament(featuredGame.id)}
-                      className={`min-h-[52px] flex items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-semibold whitespace-nowrap transition-colors ${
-                        featuredTournamentActive
-                          ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
-                          : 'border-amber-400/40 bg-[#1B1038] text-amber-200 hover:bg-[#271750]'
-                      }`}
-                    >
-                      <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>
-                        {busyTournamentGame === featuredGame.id
-                          ? 'Processing...'
-                          : featuredTournamentActive
-                            ? 'Tournament Active'
-                            : '0.1 Testnet π Challenge'}
-                      </span>
-                    </button>
+                    {featuredGame.id === 'metro_runner' && (
+                      <button
+                        type="button"
+                        disabled={busyTournamentGame === featuredGame.id}
+                        onClick={() => void handleEnterTournament(featuredGame.id)}
+                        className={`min-h-[52px] flex items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-semibold whitespace-nowrap transition-colors ${
+                          featuredTournamentActive
+                            ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                            : 'border-amber-400/40 bg-[#1B1038] text-amber-200 hover:bg-[#271750]'
+                        }`}
+                      >
+                        <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>
+                          {busyTournamentGame === featuredGame.id
+                            ? 'Processing...'
+                            : featuredTournamentActive
+                              ? 'Tournament Active'
+                              : '0.1 Testnet π Challenge'}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -933,22 +915,6 @@ export default function App() {
                           >
                             <Play className="w-3.5 h-3.5 fill-slate-950" />
                             <span>Launch 3D</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyTournamentGame === game.id}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleEnterTournament(game.id);
-                            }}
-                            className={`min-h-[42px] flex items-center justify-center gap-1 rounded-xl border px-3 py-2 text-xs font-semibold whitespace-nowrap ${
-                              tourneyActive
-                                ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
-                                : 'border-amber-400/35 bg-[#1E103D] text-amber-200 hover:bg-[#2A1854]'
-                            }`}
-                          >
-                            <Trophy className="w-3.5 h-3.5 text-amber-400" />
-                            <span>{tourneyActive ? 'Active' : '0.1 Testnet π'}</span>
                           </button>
                           <button
                             type="button"
