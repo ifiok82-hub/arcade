@@ -1,17 +1,13 @@
-import React, { useState } from 'react';
-import { RefreshCw, ShieldCheck, Smartphone, User, Volume2, VolumeX, WifiOff, X } from 'lucide-react';
+import React from 'react';
+import { ShieldCheck, Smartphone, User, Volume2, VolumeX, WifiOff, X } from 'lucide-react';
 import type { PlayerSaveData } from '../types/game';
 
 interface PiAccountModalProps {
   save: PlayerSaveData;
   isOnline: boolean;
   isPiVerified?: boolean;
-  piSdkReady?: boolean;
-  piAuthStatus?: 'idle' | 'signing_in' | 'error' | 'not_pi_browser';
-  piAuthError?: string | null;
   isEmbedded?: boolean;
   onPiLogin: () => Promise<void>;
-  onRetrySdk?: () => Promise<void>;
   onGuestMode: () => void;
   onToggleMute: () => void;
   onToggleHaptics: () => void;
@@ -22,42 +18,22 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
   save,
   isOnline,
   isPiVerified = false,
-  piSdkReady = false,
-  piAuthStatus = 'idle',
-  piAuthError = null,
   isEmbedded = false,
   onPiLogin,
-  onRetrySdk,
   onGuestMode,
   onToggleMute,
   onToggleHaptics,
   onClose,
 }) => {
-  const [localError, setLocalError] = useState<string | null>(null);
-  const [retryingSdk, setRetryingSdk] = useState(false);
   const { piUser } = save;
   const verifiedActive = isPiVerified && piUser?.mode === 'pi';
-  const loading = piAuthStatus === 'signing_in';
-  const displayedError = localError || piAuthError;
 
   const handleLogin = async () => {
-    setLocalError(null);
     try {
       await onPiLogin();
       onClose?.();
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to connect to Pi Browser.');
-    }
-  };
-
-  const handleRetrySdk = async () => {
-    if (!onRetrySdk) return;
-    setLocalError(null);
-    setRetryingSdk(true);
-    try {
-      await onRetrySdk();
-    } finally {
-      setRetryingSdk(false);
+    } catch {
+      // Logged silently to console in piNetwork.ts
     }
   };
 
@@ -85,12 +61,10 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
           </div>
           <div className="min-w-0">
             <div className="text-base font-bold text-white truncate">
-              {verifiedActive && piUser ? `@${piUser.username}` : 'Guest Pioneer (Offline Mode)'}
+              {verifiedActive && piUser ? `@${piUser.username}` : 'Guest Pioneer'}
             </div>
             <div className="text-xs text-slate-400">
-              {verifiedActive
-                ? 'Pi Testnet Verified Session · Payments Ready'
-                : 'Tap Sign in with Pi in Pi Browser to verify your account'}
+              {verifiedActive ? 'Pi Testnet Verified' : 'Metro Runner 3D Challenge - 0.1 Testnet π'}
             </div>
           </div>
         </div>
@@ -114,31 +88,6 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
           </div>
         </div>
       </div>
-
-      {!piSdkReady && isOnline && (
-        <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-950/40 p-3 text-xs text-rose-200">
-          <span className="break-words">
-            Pi SDK missing - open https://arcade-rho-two.vercel.app/ inside the REAL Pi Browser app
-          </span>
-          {onRetrySdk && (
-            <button
-              type="button"
-              disabled={retryingSdk}
-              onClick={() => void handleRetrySdk()}
-              className="inline-flex items-center gap-1 rounded-lg border border-rose-300/40 bg-rose-900/50 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-rose-800/60 shrink-0"
-            >
-              <RefreshCw className={`w-3 h-3 ${retryingSdk ? 'animate-spin' : ''}`} />
-              <span>{retryingSdk ? 'Checking...' : 'Retry'}</span>
-            </button>
-          )}
-        </div>
-      )}
-
-      {displayedError && (
-        <div className="mt-3 rounded-xl border border-amber-400/35 bg-amber-950/40 p-3 text-xs text-amber-200 break-words">
-          {displayedError}
-        </div>
-      )}
 
       {!isOnline && (
         <div className="mt-3 flex items-center gap-2 rounded-xl border border-white/10 bg-[#1B1038] p-3 text-xs text-slate-300">
@@ -206,12 +155,6 @@ export const PiAccountModal: React.FC<PiAccountModalProps> = ({
           Offline Practice Mode awards non-transferable Training Coins; all live Pi Testnet transactions execute strictly through official merchant Pi.createPayment().
         </p>
       </div>
-
-      <p className="mt-4 text-xs leading-relaxed text-slate-400">
-        {piSdkReady
-          ? 'Pi SDK detected. Use the real Pi Browser app for @username login and official Pi Testnet Metro Runner 3D Challenge (0.1 Testnet π).'
-          : 'Playing outside Pi Browser? Earn non-transferable Training Coins offline or open https://arcade-rho-two.vercel.app/ inside the REAL Pi Browser app for Pi SDK login & 0.1 Testnet π Challenge.'}
-      </p>
     </div>
   );
 
